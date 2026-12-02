@@ -1,11 +1,13 @@
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use ineedbot_core::{
-    AgentEvent, AgentMode, AvatarConfig, ByokConfig, ClientEnvelope, ProviderKind, VpsProfile,
+    AgentEvent, AgentMode, AgentProfile, AttachmentPayload, AvatarConfig, ByokConfig,
+    ClientEnvelope, CloudProfile, ProviderKind,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, path::PathBuf};
+use std::{fs, io::{Cursor, Read}, path::PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -13,27 +15,54 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 pub struct AppSettings {
     pub mode: AgentMode,
     pub byok: ByokConfig,
-    pub avatar: AvatarConfig,
-    pub vps: VpsProfile,
+    pub clouds: Vec<CloudProfile>,
+    pub active_cloud_id: String,
+    pub agents: Vec<AgentProfile>,
+    pub active_agent_id: String,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            mode: AgentMode::LocalDirect,
+            mode: AgentMode::Lokal,
             byok: ByokConfig {
                 provider: ProviderKind::Gemini,
                 api_key: String::new(),
                 model: "gemini-2.5-flash".to_string(),
                 base_url: None,
             },
-            avatar: AvatarConfig::default(),
-            vps: VpsProfile {
-                id: "tencent-cloud".to_string(),
-                label: "Tencent Cloud VPS".to_string(),
+            clouds: vec![CloudProfile {
+                id: "cloud-1".to_string(),
+                label: "Cloud Utama".to_string(),
                 endpoint: "http://127.0.0.1:8787".to_string(),
                 token: String::new(),
-            },
+            }],
+            active_cloud_id: "cloud-1".to_string(),
+            agents: vec![
+                AgentProfile {
+                    id: "agent-default".to_string(),
+                    name: "ineedbot".to_string(),
+                    role: "General & Coding Assistant".to_string(),
+                    avatar: AvatarConfig::default(),
+                    agent_md: "Kamu adalah ineedbot, AI agent yang ringkas, akurat, dan siap membantu di Lokal maupun Cloud.".to_string(),
+                    model_override: None,
+                },
+                AgentProfile {
+                    id: "agent-coder".to_string(),
+                    name: "Hood Coder".to_string(),
+                    role: "Senior Rust & Fullstack Engineer".to_string(),
+                    avatar: AvatarConfig {
+                        name: "Hood Coder".to_string(),
+                        kind: "preset".to_string(),
+                        preset_path: "./avatars/hood-3.png".to_string(),
+                        accent_color: "#10B981".to_string(),
+                        image_data_url: None,
+                    },
+                    agent_md: "Fokus pada arsitektur bersih, kode aman, dan verifikasi test sebelum melapor selesai.".to_string(),
+                    model_override: None,
+                },
+            ],
+            active_agent_id: "agent-default".to_string(),
         }
     }
 }
@@ -44,7 +73,35 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
         .app_data_dir()
         .map_err(|e| format!("Gagal membaca app_data_dir: {e}"))?;
     fs::create_dir_all(&dir).map_err(|e| format!("Gagal membuat folder data: {e}"))?;
-    Ok(dir.join("settings.json"))
+    Ok(dir.join("settings_v2.json"))
+}
+
+fn active_cloud(settings: &AppSettings) -> Option<&CloudProfile> {
+    settings
+        .clouds
+        .iter()
+        .find(|c| c.id == settings.active_cloud_id)
+        .or_else(|| settings.clouds.first())
+}
+
+fn active_agent(settings: &AppSettings) -> Option<&AgentProfile> {
+    settings
+        .agents
+        .iter()
+        .find(|a| a.id == settings.active_agent_id)
+        .or_else(|| settings.agents.first())
+}
+
+fn to_ws_url(endpoint: &str, token: &str) -> String {
+    let base = endpoint.trim().trim_end_matches('/');
+    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        format!("ws://{base}")
+    };
+    format!("{ws_base}/ws?token={}", token.trim())
 }
 
 #[tauri::command]
@@ -67,20 +124,66 @@ fn save_settings(app: AppHandle, settings: AppSettings) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn check_vps_health(endpoint: String) -> Result<Value, String> {
-    let url = format!("{}/health", endpoint.trim_end_matches('/'));
+async fn check_cloud_health(endpoint: String) -> Result<Value, String> {
+    let url = format!("{}/health", endpoint.trim().trim_end_matches('/'));
     let client = Client::new();
     let resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Koneksi VPS gagal: {e}"))?;
+        .map_err(|e| format!("Koneksi Cloud gagal: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("VPS status {}", resp.status()));
+        return Err(format!("Cloud status {}", resp.status()));
     }
     resp.json::<Value>()
         .await
-        .map_err(|e| format!("Respons VPS tidak valid: {e}"))
+        .map_err(|e| format!("Respons Cloud tidak valid: {e}"))
+}
+
+async fn ws_roundtrip(endpoint: &str, token: &str, envelope: ClientEnvelope) -> Result<AgentEvent, String> {
+    let ws_url = to_ws_url(endpoint, token);
+    let (mut ws, _) = connect_async(&ws_url)
+        .await
+        .map_err(|e| format!("Gagal konek ke Cloud WebSocket: {e}"))?;
+    let payload = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
+    ws.send(Message::Text(payload))
+        .await
+        .map_err(|e| format!("Gagal mengirim request: {e}"))?;
+
+    while let Some(msg) = ws.next().await {
+        let Ok(Message::Text(raw)) = msg else { continue };
+        let Ok(ev) = serde_json::from_str::<AgentEvent>(&raw) else {
+            continue;
+        };
+        if matches!(ev, AgentEvent::Ready { .. }) {
+            continue;
+        }
+        return Ok(ev);
+    }
+    Err("WebSocket ditutup sebelum menerima respons".to_string())
+}
+
+#[tauri::command]
+async fn exec_cloud_terminal(endpoint: String, token: String, cmd: String) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::TermExec { cmd }).await
+}
+
+#[tauri::command]
+async fn list_cloud_ports(endpoint: String, token: String) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::ListPorts).await
+}
+
+#[tauri::command]
+async fn sync_cloud_agent_md(
+    endpoint: String,
+    token: String,
+    write_content: Option<String>,
+) -> Result<AgentEvent, String> {
+    let env = match write_content {
+        Some(content) => ClientEnvelope::WriteAgentMd { content },
+        None => ClientEnvelope::ReadAgentMd,
+    };
+    ws_roundtrip(&endpoint, &token, env).await
 }
 
 #[tauri::command]
@@ -88,43 +191,56 @@ async fn send_prompt(
     app: AppHandle,
     session_id: String,
     prompt: String,
+    attachments: Vec<AttachmentPayload>,
     settings: AppSettings,
 ) -> Result<(), String> {
+    let agent = active_agent(&settings).cloned();
+    let agent_md = agent.as_ref().map(|a| a.agent_md.clone()).unwrap_or_default();
+    let mut byok = settings.byok.clone();
+    if let Some(ov) = agent.as_ref().and_then(|a| a.model_override.as_ref()) {
+        if !ov.trim().is_empty() {
+            byok.model = ov.clone();
+        }
+    }
+
     match settings.mode {
-        AgentMode::VpsIneed => run_vps_task(app, session_id, prompt, settings).await,
-        AgentMode::LocalDirect => run_local_byok(app, session_id, prompt, settings.byok).await,
+        AgentMode::Cloud => {
+            let cloud = active_cloud(&settings)
+                .ok_or_else(|| "Belum ada profil Cloud yang dipilih".to_string())?
+                .clone();
+            run_cloud_task(app, session_id, prompt, attachments, agent_md, byok, cloud).await
+        }
+        AgentMode::Lokal => {
+            run_local_byok(app, session_id, prompt, attachments, agent_md, byok).await
+        }
     }
 }
 
-async fn run_vps_task(
+async fn run_cloud_task(
     app: AppHandle,
     session_id: String,
     prompt: String,
-    settings: AppSettings,
+    attachments: Vec<AttachmentPayload>,
+    agent_md: String,
+    byok: ByokConfig,
+    cloud: CloudProfile,
 ) -> Result<(), String> {
-    let base = settings.vps.endpoint.trim().trim_end_matches('/');
-    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        format!("ws://{base}")
-    };
-
-    let ws_url = format!("{ws_base}/ws?token={}", settings.vps.token.trim());
+    let ws_url = to_ws_url(&cloud.endpoint, &cloud.token);
     let (mut ws, _) = connect_async(&ws_url)
         .await
-        .map_err(|e| format!("Gagal konek ke VPS WebSocket: {e}"))?;
+        .map_err(|e| format!("Gagal konek ke Cloud WebSocket: {e}"))?;
 
     let req = ClientEnvelope::RunTask {
         session_id: session_id.clone(),
         prompt,
-        byok: settings.byok,
+        byok,
+        agent_md,
+        attachments,
     };
     let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
     ws.send(Message::Text(payload))
         .await
-        .map_err(|e| format!("Gagal mengirim task ke VPS: {e}"))?;
+        .map_err(|e| format!("Gagal mengirim task ke Cloud: {e}"))?;
 
     while let Some(msg) = ws.next().await {
         let Ok(Message::Text(raw)) = msg else { continue };
@@ -137,14 +253,48 @@ async fn run_vps_task(
             break;
         }
     }
-
     Ok(())
+}
+
+fn summarize_zip_for_prompt(name: &str, bytes: &[u8]) -> String {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return format!("[ZIP `{name}` gagal dibaca]");
+    };
+    let mut out = format!("[Isi ZIP `{name}` ({} entri)]:\n", archive.len());
+    for i in 0..archive.len().min(20) {
+        if let Ok(mut f) = archive.by_index(i) {
+            let fname = f.name().to_string();
+            out.push_str(&format!("- {fname} ({} bytes)\n", f.size()));
+            if !f.is_dir() && f.size() <= 16_384 {
+                let lower = fname.to_ascii_lowercase();
+                if lower.ends_with(".md")
+                    || lower.ends_with(".txt")
+                    || lower.ends_with(".rs")
+                    || lower.ends_with(".js")
+                    || lower.ends_with(".ts")
+                    || lower.ends_with(".json")
+                    || lower.ends_with(".toml")
+                    || lower.ends_with(".py")
+                    || lower.ends_with(".html")
+                    || lower.ends_with(".css")
+                {
+                    let mut text = String::new();
+                    if f.read_to_string(&mut text).is_ok() {
+                        out.push_str(&format!("```\n{}\n```\n", text.chars().take(2500).collect::<String>()));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 async fn run_local_byok(
     app: AppHandle,
     session_id: String,
     prompt: String,
+    attachments: Vec<AttachmentPayload>,
+    agent_md: String,
     byok: ByokConfig,
 ) -> Result<(), String> {
     let api_key = byok.api_key.trim().to_string();
@@ -153,7 +303,7 @@ async fn run_local_byok(
             "agent-event",
             &AgentEvent::Error {
                 session_id,
-                text: "API key BYOK kosong. Isi dulu di menu Settings.".to_string(),
+                text: "API key BYOK kosong. Buka Settings lalu masukkan API key Anda.".to_string(),
             },
         );
         return Ok(());
@@ -167,10 +317,36 @@ async fn run_local_byok(
         },
     );
 
+    let mut text_prompt = prompt.clone();
+    let mut image_urls: Vec<String> = Vec::new();
+    for att in &attachments {
+        if att.mime.starts_with("image/") {
+            image_urls.push(format!("data:{};base64,{}", att.mime, att.data_base64));
+        } else if let Ok(bytes) = B64.decode(att.data_base64.trim()) {
+            let is_zip = att.name.to_ascii_lowercase().ends_with(".zip") || att.mime.contains("zip");
+            if is_zip {
+                text_prompt.push_str("\n\n");
+                text_prompt.push_str(&summarize_zip_for_prompt(&att.name, &bytes));
+            } else if let Ok(txt) = String::from_utf8(bytes) {
+                text_prompt.push_str(&format!(
+                    "\n\n[File `{}`]:\n```\n{}\n```",
+                    att.name,
+                    txt.chars().take(6000).collect::<String>()
+                ));
+            }
+        }
+    }
+
     let model = if byok.model.trim().is_empty() {
         byok.provider.default_model().to_string()
     } else {
         byok.model.clone()
+    };
+
+    let sys_prompt = if agent_md.trim().is_empty() {
+        "You are ineedbot, a helpful AI agent.".to_string()
+    } else {
+        agent_md
     };
 
     let client = Client::new();
@@ -189,12 +365,22 @@ async fn run_local_byok(
             .json(&json!({
                 "model": model,
                 "max_tokens": 4096,
+                "system": sys_prompt,
                 "stream": true,
-                "messages": [{ "role": "user", "content": prompt }]
+                "messages": [{ "role": "user", "content": text_prompt }]
             }))
             .send()
             .await
     } else {
+        let user_content = if image_urls.is_empty() {
+            json!(text_prompt)
+        } else {
+            let mut parts = vec![json!({ "type": "text", "text": text_prompt })];
+            for url in image_urls {
+                parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+            }
+            json!(parts)
+        };
         client
             .post(format!("{base}/chat/completions"))
             .bearer_auth(&api_key)
@@ -202,8 +388,8 @@ async fn run_local_byok(
                 "model": model,
                 "stream": true,
                 "messages": [
-                    { "role": "system", "content": "You are ineedbot, a helpful AI agent." },
-                    { "role": "user", "content": prompt }
+                    { "role": "system", "content": sys_prompt },
+                    { "role": "user", "content": user_content }
                 ]
             }))
             .send()
@@ -284,7 +470,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_settings,
-            check_vps_health,
+            check_cloud_health,
+            exec_cloud_terminal,
+            list_cloud_ports,
+            sync_cloud_agent_md,
             send_prompt,
         ])
         .run(tauri::generate_context!())

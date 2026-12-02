@@ -33,7 +33,7 @@ impl ProviderKind {
     }
 }
 
-/// User-supplied BYOK configuration stored locally on device and forwarded per-session when needed.
+/// User-supplied BYOK configuration stored locally on device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ByokConfig {
     pub provider: ProviderKind,
@@ -42,12 +42,14 @@ pub struct ByokConfig {
     pub base_url: Option<String>,
 }
 
-/// User-customizable avatar configuration (preset icon/eyes, color, or custom image data URL).
+/// Customizable avatar configuration: built-in InNeedHood preset, uploaded image, or accent color.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AvatarConfig {
     pub name: String,
-    /// "eyes" | "orb" | "image"
+    /// "preset" | "image" | "orb"
     pub kind: String,
+    /// e.g. "./avatars/hood-0.png"
+    pub preset_path: String,
     pub accent_color: String,
     pub image_data_url: Option<String>,
 }
@@ -56,42 +58,60 @@ impl Default for AvatarConfig {
     fn default() -> Self {
         Self {
             name: "ineedbot".to_string(),
-            kind: "eyes".to_string(),
+            kind: "preset".to_string(),
+            preset_path: "./avatars/hood-0.png".to_string(),
             accent_color: "#6960F1".to_string(),
             image_data_url: None,
         }
     }
 }
 
-/// Connection profile for an `ineedbot-node` VPS gateway.
+/// Execution mode: Lokal (on-phone) or Cloud (connected to a VPS running `ineedbot-node`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    Lokal,
+    Cloud,
+}
+
+/// A saved Cloud (VPS) connection profile. Users can add and switch between multiple Clouds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VpsProfile {
+pub struct CloudProfile {
     pub id: String,
     pub label: String,
-    /// e.g. "https://bot.yourdomain.com" or "http://1.2.3.4:8787"
     pub endpoint: String,
     pub token: String,
 }
 
-/// Execution mode selected in the mobile UI.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentMode {
-    /// Direct BYOK chat from the mobile app without touching a VPS.
-    LocalDirect,
-    /// Super-power mode routed through `ineedbot-node` on VPS -> `ineed` (`ineedcodes`).
-    VpsIneed,
-}
-
+/// Multi-agent profile: each agent has its own avatar, role/AGENT.md instructions, and model override.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatMessage {
+pub struct AgentProfile {
     pub id: String,
+    pub name: String,
     pub role: String,
-    pub content: String,
-    pub timestamp_ms: u64,
+    pub avatar: AvatarConfig,
+    pub agent_md: String,
+    pub model_override: Option<String>,
 }
 
-/// Client -> VPS Gateway WebSocket/HTTP request.
+/// File/Image/ZIP attachment sent with a prompt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentPayload {
+    pub name: String,
+    pub mime: String,
+    /// Base64-encoded file bytes.
+    pub data_base64: String,
+}
+
+/// Listening TCP port discovered on the Cloud VPS.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortInfo {
+    pub port: u16,
+    pub process: String,
+    pub preview_path: String,
+}
+
+/// Client -> Cloud Gateway WebSocket message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientEnvelope {
@@ -99,12 +119,23 @@ pub enum ClientEnvelope {
         session_id: String,
         prompt: String,
         byok: ByokConfig,
+        #[serde(default)]
+        agent_md: String,
+        #[serde(default)]
+        attachments: Vec<AttachmentPayload>,
+    },
+    TermExec {
+        cmd: String,
+    },
+    ListPorts,
+    ReadAgentMd,
+    WriteAgentMd {
+        content: String,
     },
     Ping,
 }
 
-/// VPS Gateway (`ineedbot-node`) / Local Agent -> Mobile UI streaming events.
-/// Mirrors `ineed serve` events (`started`, `note`, `tool`, `text`, `done`, `error`).
+/// Cloud Gateway (`ineedbot-node`) / Lokal Agent -> Mobile UI streaming events.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -137,6 +168,17 @@ pub enum AgentEvent {
     Error {
         session_id: String,
         text: String,
+    },
+    TermOutput {
+        stdout: String,
+        stderr: String,
+        exit_code: i32,
+    },
+    PortsList {
+        ports: Vec<PortInfo>,
+    },
+    AgentMdContent {
+        content: String,
     },
     Pong,
 }

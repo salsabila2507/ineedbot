@@ -1,14 +1,16 @@
 mod bridge;
 mod llm;
+mod workspace;
 
 use axum::{
+    body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        Path as AxumPath, Query, Request, State,
     },
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-    routing::get,
+    response::{IntoResponse, Response},
+    routing::{any, get},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -16,7 +18,7 @@ use ineedbot_core::{AgentEvent, ClientEnvelope};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
@@ -27,10 +29,11 @@ struct AppState {
     auth_token: String,
     ineed_serve_url: String,
     ineed_serve_token: Option<String>,
+    workdir: PathBuf,
 }
 
 #[derive(Deserialize)]
-struct WsAuthQuery {
+struct AuthQuery {
     token: Option<String>,
 }
 
@@ -57,25 +60,41 @@ async fn main() {
     let ineed_serve_url = std::env::var("INEED_SERVE_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:7777".to_string());
     let ineed_serve_token = std::env::var("INEED_SERVE_TOKEN").ok();
+    let workdir = workspace::workspace_dir();
 
     let state = Arc::new(AppState {
         http: Client::new(),
         auth_token,
         ineed_serve_url,
         ineed_serve_token,
+        workdir: workdir.clone(),
     });
 
     let app = Router::new()
         .route("/health", get(health_handler))
+        .route("/ports", get(ports_handler))
+        .route("/proxy/:port", any(proxy_root_handler))
+        .route("/proxy/:port/*path", any(proxy_path_handler))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
 
-    info!("ineedbot-node listening on http://{bind_addr}");
+    info!(
+        "ineedbot-node listening on http://{bind_addr} (workdir: {})",
+        workdir.display()
+    );
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .expect("failed to bind TCP listener");
     axum::serve(listener, app).await.expect("server error");
+}
+
+fn is_authorized(headers: &HeaderMap, query_token: Option<&str>, expected: &str) -> bool {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    bearer.or(query_token).unwrap_or("") == expected
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -89,23 +108,101 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
     Json(json!({
         "ok": true,
         "node_version": env!("CARGO_PKG_VERSION"),
-        "ineed_connected": ineed_ok
+        "ineed_connected": ineed_ok,
+        "workdir": state.workdir.display().to_string()
     }))
+}
+
+async fn ports_handler(
+    headers: HeaderMap,
+    Query(query): Query<AuthQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if !is_authorized(&headers, query.token.as_deref(), &state.auth_token) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let ports = workspace::list_listening_ports().await;
+    Json(json!({ "ports": ports })).into_response()
+}
+
+async fn proxy_root_handler(
+    AxumPath(port): AxumPath<u16>,
+    Query(query): Query<AuthQuery>,
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    proxy_forward(port, "", query.token.as_deref(), state, req).await
+}
+
+async fn proxy_path_handler(
+    AxumPath((port, path)): AxumPath<(u16, String)>,
+    Query(query): Query<AuthQuery>,
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    proxy_forward(port, &path, query.token.as_deref(), state, req).await
+}
+
+async fn proxy_forward(
+    port: u16,
+    path: &str,
+    query_token: Option<&str>,
+    state: Arc<AppState>,
+    req: Request,
+) -> Response {
+    if !is_authorized(req.headers(), query_token, &state.auth_token) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+
+    let suffix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", path.trim_start_matches('/'))
+    };
+    let target_url = format!("http://127.0.0.1:{port}{suffix}");
+    let method = req.method().clone();
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("invalid body: {e}")).into_response(),
+    };
+
+    match state
+        .http
+        .request(method, &target_url)
+        .body(body_bytes)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("text/html; charset=utf-8")
+                .to_string();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header(axum::http::header::CONTENT_TYPE, content_type)
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("Port {port} tidak merespons: {e}"),
+        )
+            .into_response(),
+    }
 }
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
-    Query(query): Query<WsAuthQuery>,
+    Query(query): Query<AuthQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let bearer = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "));
-
-    let provided = bearer.or(query.token.as_deref()).unwrap_or("");
-    if provided != state.auth_token {
+    if !is_authorized(&headers, query.token.as_deref(), &state.auth_token) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
 
@@ -150,14 +247,63 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             ClientEnvelope::Ping => {
                 let _ = ev_tx.send(AgentEvent::Pong).await;
             }
+            ClientEnvelope::TermExec { cmd } => {
+                let workdir = state.workdir.clone();
+                let tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    let (stdout, stderr, exit_code) = workspace::exec_shell(&workdir, &cmd).await;
+                    let _ = tx
+                        .send(AgentEvent::TermOutput {
+                            stdout,
+                            stderr,
+                            exit_code,
+                        })
+                        .await;
+                });
+            }
+            ClientEnvelope::ListPorts => {
+                let tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    let ports = workspace::list_listening_ports().await;
+                    let _ = tx.send(AgentEvent::PortsList { ports }).await;
+                });
+            }
+            ClientEnvelope::ReadAgentMd => {
+                let content = workspace::read_agent_md(&state.workdir);
+                let _ = ev_tx.send(AgentEvent::AgentMdContent { content }).await;
+            }
+            ClientEnvelope::WriteAgentMd { content } => {
+                let _ = workspace::write_agent_md(&state.workdir, &content);
+                let _ = ev_tx.send(AgentEvent::AgentMdContent { content }).await;
+            }
             ClientEnvelope::RunTask {
                 session_id,
                 prompt,
                 byok,
+                agent_md,
+                attachments,
             } => {
                 let st = state.clone();
                 let tx = ev_tx.clone();
                 tokio::spawn(async move {
+                    let saved = workspace::save_attachments(&st.workdir, &attachments);
+                    let mut composed_prompt = String::new();
+                    if !agent_md.trim().is_empty() {
+                        composed_prompt.push_str("[AGENT.md Instructions]\n");
+                        composed_prompt.push_str(agent_md.trim());
+                        composed_prompt.push_str("\n\n");
+                    }
+                    if !saved.is_empty() {
+                        composed_prompt.push_str("[Uploaded Attachments]\n");
+                        for line in saved {
+                            composed_prompt.push_str("- ");
+                            composed_prompt.push_str(&line);
+                            composed_prompt.push('\n');
+                        }
+                        composed_prompt.push('\n');
+                    }
+                    composed_prompt.push_str(&prompt);
+
                     let ineed_up = bridge::check_ineed_health(
                         &st.http,
                         &st.ineed_serve_url,
@@ -171,7 +317,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                             &st.ineed_serve_url,
                             st.ineed_serve_token.as_deref(),
                             &session_id,
-                            &prompt,
+                            &composed_prompt,
                             &tx,
                         )
                         .await
@@ -184,12 +330,24 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     ),
                                 })
                                 .await;
-                            llm::stream_byok_completion(&st.http, &session_id, &prompt, &byok, &tx)
-                                .await;
+                            llm::stream_byok_completion(
+                                &st.http,
+                                &session_id,
+                                &composed_prompt,
+                                &byok,
+                                &tx,
+                            )
+                            .await;
                         }
                     } else {
-                        llm::stream_byok_completion(&st.http, &session_id, &prompt, &byok, &tx)
-                            .await;
+                        llm::stream_byok_completion(
+                            &st.http,
+                            &session_id,
+                            &composed_prompt,
+                            &byok,
+                            &tx,
+                        )
+                        .await;
                     }
                 });
             }
