@@ -45,7 +45,7 @@ svg {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
+  padding: max(env(safe-area-inset-top), 28px) 14px 10px;
   border-bottom: 1px solid var(--border);
   background: rgba(12, 13, 18, 0.92);
   backdrop-filter: blur(12px);
@@ -462,7 +462,7 @@ svg {
   grid-template-columns: repeat(4, 1fr);
   border-top: 1px solid var(--border);
   background: var(--surface);
-  padding: 6px 4px;
+  padding: 8px 4px max(env(safe-area-inset-bottom), 48px);
 }
 
 .nav-btn {
@@ -505,7 +505,7 @@ svg {
   background: var(--surface);
   border-top-left-radius: 22px;
   border-top-right-radius: 22px;
-  padding: 18px;
+  padding: 18px 18px max(env(safe-area-inset-bottom), 56px);
   border-top: 1px solid var(--border);
 }
 
