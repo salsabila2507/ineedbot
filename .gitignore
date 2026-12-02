@@ -1,0 +1,5 @@
+target/
+node_modules/
+apps/ineedbot-app/src-tauri/gen/
+.DS_Store
+*.log

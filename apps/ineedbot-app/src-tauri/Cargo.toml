@@ -1,0 +1,23 @@
+[package]
+name = "ineedbot-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ineedbot_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ineedbot-core = { path = "../../../crates/ineedbot-core" }
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+uuid.workspace = true

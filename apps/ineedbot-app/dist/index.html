@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>ineedbot</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Top Bar (OpenBot-inspired) -->
+      <header class="topbar">
+        <div class="brand">
+          <div id="header-avatar" class="avatar-badge"></div>
+          <div>
+            <div id="bot-name" class="bot-title">ineedbot</div>
+            <div id="status-line" class="status-sub">Local · BYOK</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="mode-toggle" class="pill-btn" title="Ganti mode Local / VPS">Local</button>
+          <button id="open-settings" class="icon-btn" aria-label="Settings">⚙️</button>
+        </div>
+      </header>
+
+      <!-- Main Chat Area -->
+      <main id="chat-scroll" class="chat-area">
+        <div id="welcome-card" class="welcome-card">
+          <div id="hero-avatar" class="hero-avatar"></div>
+          <h2 id="hero-title">Halo, saya ineedbot</h2>
+          <p>Pilih quick skill di bawah atau ketik apa saja. Sambungkan ke VPS Tencent untuk mode <strong>ineedcodes</strong>.</p>
+          <div class="quick-chips">
+            <button class="chip" data-prompt="Buatkan ringkasan rencana kerja harian yang rapi.">📋 Rencana Harian</button>
+            <button class="chip" data-prompt="Bantu saya debug dan jelaskan error ini secara singkat.">🛠️ Debug Cepat</button>
+            <button class="chip" data-prompt="Cek status workspace di VPS dan laporkan file terbaru.">☁️ Cek VPS</button>
+          </div>
+        </div>
+        <div id="messages" class="messages"></div>
+      </main>
+
+      <!-- Composer -->
+      <footer class="composer-wrap">
+        <div id="tool-bar" class="tool-bar hidden"></div>
+        <form id="chat-form" class="composer">
+          <textarea id="prompt-input" rows="1" placeholder="Tanya atau beri tugas ke ineedbot..."></textarea>
+          <button id="send-btn" type="submit" class="send-btn">↑</button>
+        </form>
+      </footer>
+
+      <!-- Settings Modal (BYOK, VPS, Custom Avatar) -->
+      <div id="settings-modal" class="modal hidden">
+        <div class="modal-sheet">
+          <div class="modal-header">
+            <h3>Pengaturan ineedbot</h3>
+            <button id="close-settings" class="icon-btn">✕</button>
+          </div>
+
+          <div class="section">
+            <h4>🎨 Custom Avatar</h4>
+            <label>Nama Bot
+              <input id="cfg-bot-name" type="text" placeholder="ineedbot" />
+            </label>
+            <label>Gaya Avatar
+              <select id="cfg-avatar-kind">
+                <option value="eyes">OpenBot Eyes</option>
+                <option value="orb">Glow Orb</option>
+                <option value="image">Upload Foto Sendiri</option>
+              </select>
+            </label>
+            <label>Warna Aksen
+              <input id="cfg-avatar-color" type="color" value="#6960F1" />
+            </label>
+            <label id="avatar-file-wrap" class="hidden">Pilih Gambar Avatar
+              <input id="cfg-avatar-file" type="file" accept="image/*" />
+            </label>
+          </div>
+
+          <div class="section">
+            <h4>🔑 API Key (BYOK)</h4>
+            <label>Provider
+              <select id="cfg-provider">
+                <option value="gemini">Google Gemini</option>
+                <option value="open_ai">OpenAI</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="open_router">OpenRouter</option>
+                <option value="custom_open_ai">Custom OpenAI-Compatible</option>
+              </select>
+            </label>
+            <label>API Key
+              <input id="cfg-api-key" type="password" placeholder="Masukkan API key Anda..." />
+            </label>
+            <label>Model
+              <input id="cfg-model" type="text" placeholder="gemini-2.5-flash" />
+            </label>
+            <label>Base URL (opsional)
+              <input id="cfg-base-url" type="text" placeholder="Kosongkan untuk default provider" />
+            </label>
+          </div>
+
+          <div class="section">
+            <h4>☁️ Cloud VPS (ineedcodes)</h4>
+            <label>Mode Aktif
+              <select id="cfg-mode">
+                <option value="local_direct">Local Direct (BYOK di HP)</option>
+                <option value="vps_ineed">VPS Cloud (ineedbot-node + ineedcodes)</option>
+              </select>
+            </label>
+            <label>Endpoint VPS
+              <input id="cfg-vps-url" type="text" placeholder="https://bot.domainanda.com" />
+            </label>
+            <label>Token VPS
+              <input id="cfg-vps-token" type="password" placeholder="inb_..." />
+            </label>
+            <div class="row-actions">
+              <button id="test-vps-btn" type="button" class="secondary-btn">Test Koneksi VPS</button>
+              <span id="vps-test-result" class="muted"></span>
+            </div>
+          </div>
+
+          <button id="save-settings-btn" type="button" class="primary-btn">Simpan Pengaturan</button>
+        </div>
+      </div>
+    </div>
+    <script src="./app.js"></script>
+  </body>
+</html>

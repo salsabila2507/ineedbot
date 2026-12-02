@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.schema.tauri.app/config/2",
+  "productName": "ineedbot",
+  "version": "0.1.0",
+  "identifier": "codes.ineed.ineedbot",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "ineedbot",
+        "width": 430,
+        "height": 860,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all"
+  }
+}
