@@ -44,14 +44,23 @@ jobs:
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android
       - working-directory: apps/ineedbot-app
         run: |
           npm install
           npx tauri icon src-tauri/icons/icon.png
           npx tauri android init
-          npx tauri android build --apk --debug
+          npx tauri android build --apk --target aarch64
+      - name: Sign release APK
+        run: |
+          keytool -genkeypair -v -keystore /tmp/ineedbot.keystore -alias ineedbot -keyalg RSA -keysize 2048 -validity 10000 -storepass ineedbot123 -keypass ineedbot123 -dname "CN=ineedbot,O=ineed,C=ID"
+          APK_IN=$(find apps/ineedbot-app/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Found APK: $APK_IN"
+          mkdir -p dist-apk
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -p 4 "$APK_IN" /tmp/aligned.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks /tmp/ineedbot.keystore --ks-pass pass:ineedbot123 --key-pass pass:ineedbot123 --out dist-apk/ineedbot-arm64-release.apk /tmp/aligned.apk
+          ls -lh dist-apk/ineedbot-arm64-release.apk
       - uses: actions/upload-artifact@v4
         with:
           name: ineedbot-android-apk
-          path: apps/ineedbot-app/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: dist-apk/ineedbot-arm64-release.apk

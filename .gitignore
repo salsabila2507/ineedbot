@@ -1,5 +1,6 @@
 target/
 node_modules/
 apps/ineedbot-app/src-tauri/gen/
+apk-output/
 .DS_Store
 *.log
