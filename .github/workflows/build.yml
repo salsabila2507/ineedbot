@@ -48,6 +48,7 @@ jobs:
       - working-directory: apps/ineedbot-app
         run: |
           npm install
+          npx tauri icon src-tauri/icons/icon.png
           npx tauri android init
           npx tauri android build --apk --debug
       - uses: actions/upload-artifact@v4
