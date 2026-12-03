@@ -399,6 +399,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 let skills = store::builtin_skills();
                 let _ = ev_tx.send(AgentEvent::SkillsList { skills }).await;
             }
+            ClientEnvelope::BrowserFetch { url } => {
+                let client = state.http.clone();
+                let tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    let ev = fetch_browser_page(&client, &url).await;
+                    let _ = tx.send(ev).await;
+                });
+            }
             ClientEnvelope::RunTask {
                 session_id,
                 prompt,
@@ -433,4 +441,80 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     }
 
     writer.abort();
+}
+
+async fn fetch_browser_page(client: &reqwest::Client, raw_url: &str) -> AgentEvent {
+    let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        raw_url.trim().to_string()
+    } else {
+        format!("https://{}", raw_url.trim())
+    };
+    let resp = match client
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, "ineedbot-browser/0.1")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return AgentEvent::Error {
+                session_id: "browser".into(),
+                text: format!("Gagal membuka {url}: {e}"),
+            }
+        }
+    };
+    let status = resp.status().as_u16();
+    let final_url = resp.url().to_string();
+    let body = resp.text().await.unwrap_or_default();
+    let title = extract_html_title(&body).unwrap_or_else(|| final_url.clone());
+    let text_preview = strip_html_tags(&body).chars().take(6000).collect();
+    let html_preview = body.chars().take(120_000).collect();
+    AgentEvent::BrowserPage {
+        url: final_url,
+        title,
+        status,
+        text_preview,
+        html_preview,
+    }
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title")?;
+    let gt = lower[start..].find('>')? + start + 1;
+    let end = lower[gt..].find("</title>")? + gt;
+    let title = html[gt..end].trim();
+    if title.is_empty() { None } else { Some(title.to_string()) }
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len().min(8192));
+    let mut in_tag = false;
+    let mut last_space = true;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+            }
+            c if !in_tag => {
+                if c.is_whitespace() {
+                    if !last_space {
+                        out.push(' ');
+                        last_space = true;
+                    }
+                } else {
+                    out.push(c);
+                    last_space = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.trim().to_string()
 }

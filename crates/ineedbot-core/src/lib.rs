@@ -184,6 +184,9 @@ pub enum ClientEnvelope {
         byok: ByokConfig,
     },
     ListSkills,
+    BrowserFetch {
+        url: String,
+    },
     Ping,
 }
 
@@ -248,6 +251,13 @@ pub enum AgentEvent {
     },
     SkillsList {
         skills: Vec<SkillItem>,
+    },
+    BrowserPage {
+        url: String,
+        title: String,
+        status: u16,
+        text_preview: String,
+        html_preview: String,
     },
     Pong,
 }

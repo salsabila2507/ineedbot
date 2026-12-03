@@ -262,18 +262,170 @@ svg {
 .code-head {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   padding: 5px 10px;
   font-size: 11px;
   background: #1e2230;
   color: #9ca3af;
 }
 
-.copy-btn {
+.code-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.copy-btn,
+.preview-code-btn {
   border: none;
   background: transparent;
   color: #e5e7eb;
   font-size: 11px;
   cursor: pointer;
+  padding: 2px 4px;
+}
+
+.preview-code-btn {
+  color: #a78bfa;
+  font-weight: 600;
+}
+
+.msg,
+.msg * {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.msg-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+
+.msg-copy-btn {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.html-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+}
+
+.html-modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.html-modal-frame {
+  flex: 1;
+  width: 100%;
+  border: none;
+  background: #ffffff;
+}
+
+.browser-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 6px 12px 0;
+  overflow-x: auto;
+}
+
+.browser-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.browser-tab.active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.browser-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+}
+
+.browser-bar input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+
+.browser-mode-row {
+  display: flex;
+  gap: 6px;
+  padding: 0 12px 8px;
+}
+
+.browser-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.browser-frame {
+  flex: 1;
+  width: 100%;
+  border: none;
+  background: #ffffff;
+}
+
+.browser-reader {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+}
+
+.browser-reader-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 0;
+}
+
+.browser-actions {
+  display: flex;
+  gap: 8px;
+  padding: 8px 12px;
+}
+
+.browser-actions .secondary-btn,
+.browser-actions .primary-btn {
+  flex: 1;
 }
 
 .code-wrap pre {

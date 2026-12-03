@@ -76,6 +76,35 @@ function showScreen(name) {
   el("drawer-overlay").classList.add("hidden");
 }
 
+function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+    return;
+  }
+  fallbackCopy(text);
+}
+
+function fallbackCopy(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  try {
+    document.execCommand("copy");
+  } catch {}
+  document.body.removeChild(ta);
+}
+
+function isPreviewableHtml(lang, rawCode) {
+  const l = String(lang || "").trim().toLowerCase();
+  if (l === "html" || l === "htm" || l === "svg") return true;
+  const trimmed = String(rawCode || "").trim().toLowerCase();
+  return trimmed.startsWith("<!doctype html") || trimmed.startsWith("<html");
+}
+
 function renderMarkdown(raw) {
   const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const parts = String(raw || "").split(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g);
@@ -87,12 +116,23 @@ function renderMarkdown(raw) {
       .replace(/\n/g, "<br/>");
     html += text;
     if (i + 2 < parts.length) {
-      const lang = esc(parts[i + 1] || "code");
-      const code = esc(parts[i + 2] || "");
-      html += `<div class="code-wrap"><div class="code-head"><span>${lang}</span><button class="copy-btn" data-copy="${encodeURIComponent(parts[i + 2] || "")}">Copy</button></div><pre><code>${code}</code></pre></div>`;
+      const rawLang = parts[i + 1] || "code";
+      const rawCode = parts[i + 2] || "";
+      const lang = esc(rawLang);
+      const code = esc(rawCode);
+      const enc = encodeURIComponent(rawCode);
+      const previewBtn = isPreviewableHtml(rawLang, rawCode)
+        ? `<button type="button" class="preview-code-btn" data-html="${enc}">Preview</button>`
+        : "";
+      html += `<div class="code-wrap"><div class="code-head"><span>${lang}</span><div class="code-actions">${previewBtn}<button type="button" class="copy-btn" data-copy="${enc}">Copy</button></div></div><pre><code>${code}</code></pre></div>`;
     }
   }
   return html;
+}
+
+function renderBotBubble(div, raw) {
+  div.dataset.raw = String(raw || "");
+  div.innerHTML = `${renderMarkdown(raw)}<div class="msg-actions"><button type="button" class="msg-copy-btn">Copy</button></div>`;
 }
 
 function applySettingsToUI() {
@@ -186,6 +226,7 @@ function renderAgentsTab() {
   el("ag-role").value = cur.role;
   el("ag-color").value = cur.avatar.accent_color || "#7C5CFC";
   el("ag-md").value = cur.agent_md || "";
+  el("delete-agent-btn").disabled = settings.agents.length <= 1;
 
   const gal = el("avatar-gallery");
   gal.innerHTML = "";
@@ -244,7 +285,7 @@ function appendMessage(role, text, isError = false) {
   const div = document.createElement("div");
   div.className = `msg ${role}${isError ? " error" : ""}`;
   if (role === "bot" && !isError) {
-    div.innerHTML = renderMarkdown(text);
+    renderBotBubble(div, text);
   } else {
     div.textContent = text;
   }
@@ -293,11 +334,11 @@ async function init() {
           activeBotBubble = appendMessage("bot", "");
         }
         activeBotRaw += payload.text;
-        activeBotBubble.innerHTML = renderMarkdown(activeBotRaw);
+        renderBotBubble(activeBotBubble, activeBotRaw);
         el("chat-scroll").scrollTop = el("chat-scroll").scrollHeight;
       } else if (payload.type === "done") {
         if (activeBotBubble && !activeBotRaw && payload.text) {
-          activeBotBubble.innerHTML = renderMarkdown(payload.text);
+          renderBotBubble(activeBotBubble, payload.text);
         }
         activeBotBubble = null;
         activeBotRaw = "";
@@ -355,6 +396,7 @@ document.querySelectorAll(".drawer-item").forEach((btn) => {
     if (nav === "schedule") loadSchedules();
     if (nav === "workflows") loadWorkflows();
     if (nav === "marketplace") loadSkills();
+    if (nav === "browser") renderBrowser();
   });
 });
 
@@ -382,11 +424,31 @@ el("chat-form").addEventListener("submit", (e) => {
 });
 
 el("messages").addEventListener("click", (e) => {
-  const btn = e.target.closest(".copy-btn");
-  if (!btn || !btn.dataset.copy) return;
-  navigator.clipboard?.writeText(decodeURIComponent(btn.dataset.copy));
-  btn.textContent = "Copied";
-  setTimeout(() => (btn.textContent = "Copy"), 1200);
+  const codeBtn = e.target.closest(".copy-btn");
+  if (codeBtn && codeBtn.dataset.copy) {
+    copyText(decodeURIComponent(codeBtn.dataset.copy));
+    codeBtn.textContent = "Copied";
+    setTimeout(() => (codeBtn.textContent = "Copy"), 1200);
+    return;
+  }
+  const msgCopyBtn = e.target.closest(".msg-copy-btn");
+  if (msgCopyBtn) {
+    const bubble = msgCopyBtn.closest(".msg");
+    copyText(bubble?.dataset?.raw || bubble?.innerText || "");
+    msgCopyBtn.textContent = "Copied";
+    setTimeout(() => (msgCopyBtn.textContent = "Copy"), 1200);
+    return;
+  }
+  const previewBtn = e.target.closest(".preview-code-btn");
+  if (previewBtn && previewBtn.dataset.html) {
+    el("html-preview-frame").srcdoc = decodeURIComponent(previewBtn.dataset.html);
+    el("html-preview-modal").classList.remove("hidden");
+  }
+});
+
+el("close-html-preview-btn").addEventListener("click", () => {
+  el("html-preview-modal").classList.add("hidden");
+  el("html-preview-frame").srcdoc = "";
 });
 
 el("file-input").addEventListener("change", (e) => {
@@ -659,6 +721,14 @@ el("save-agent-btn").addEventListener("click", async () => {
   applySettingsToUI();
 });
 
+el("delete-agent-btn").addEventListener("click", async () => {
+  if (settings.agents.length <= 1) return;
+  settings.agents = settings.agents.filter((a) => a.id !== settings.active_agent_id);
+  settings.active_agent_id = settings.agents[0].id;
+  await persistSettings();
+  applySettingsToUI();
+});
+
 el("sync-agent-md-btn").addEventListener("click", async () => {
   const cloud = getActiveCloud();
   if (!invoke || !cloud) return;
@@ -693,6 +763,155 @@ el("save-settings-btn").addEventListener("click", async () => {
   await persistSettings();
   applySettingsToUI();
   showScreen("threads");
+});
+
+// Browser Agent
+let browserTabs = [
+  { id: "tab-1", url: "https://example.com", title: "example.com", history: ["https://example.com"], histIdx: 0, readerText: "", readerMeta: "" },
+];
+let activeBrowserTabId = "tab-1";
+let browserMode = "live"; // "live" | "vps"
+
+function getActiveBrowserTab() {
+  return browserTabs.find((t) => t.id === activeBrowserTabId) || browserTabs[0];
+}
+
+function normalizeUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "https://example.com";
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(s)) return `https://${s}`;
+  return `https://duckduckgo.com/?q=${encodeURIComponent(s)}`;
+}
+
+function renderBrowser() {
+  const strip = el("browser-tabs");
+  strip.innerHTML = "";
+  browserTabs.forEach((tab) => {
+    const btn = document.createElement("div");
+    btn.className = `browser-tab ${tab.id === activeBrowserTabId ? "active" : ""}`;
+    btn.innerHTML = `<span>${tab.title || "Tab"}</span>${browserTabs.length > 1 ? '<span class="tab-close" style="opacity:.7">×</span>' : ""}`;
+    btn.addEventListener("click", (ev) => {
+      if (ev.target.classList.contains("tab-close")) {
+        browserTabs = browserTabs.filter((t) => t.id !== tab.id);
+        activeBrowserTabId = browserTabs[0].id;
+        renderBrowser();
+        return;
+      }
+      activeBrowserTabId = tab.id;
+      renderBrowser();
+    });
+    strip.appendChild(btn);
+  });
+
+  const cur = getActiveBrowserTab();
+  el("browser-url-input").value = cur.url;
+  const isVps = browserMode === "vps";
+  el("browser-mode-live").classList.toggle("active", !isVps);
+  el("browser-mode-vps").classList.toggle("active", isVps);
+  el("browser-frame").classList.toggle("hidden", isVps);
+  el("browser-reader").classList.toggle("hidden", !isVps);
+
+  if (isVps) {
+    el("browser-reader-meta").textContent = cur.readerMeta || "Mode VPS Reader — klik Buka untuk mengambil halaman lewat VPS.";
+    el("browser-reader-text").textContent = cur.readerText || "";
+  } else if (el("browser-frame").src !== cur.url) {
+    el("browser-frame").src = cur.url;
+  }
+}
+
+async function openBrowserUrl(rawUrl, pushHist = true) {
+  const cur = getActiveBrowserTab();
+  const url = normalizeUrl(rawUrl);
+  cur.url = url;
+  try {
+    cur.title = new URL(url).hostname;
+  } catch {
+    cur.title = url.slice(0, 24);
+  }
+  if (pushHist && cur.history[cur.histIdx] !== url) {
+    cur.history = cur.history.slice(0, cur.histIdx + 1);
+    cur.history.push(url);
+    cur.histIdx = cur.history.length - 1;
+  }
+  renderBrowser();
+
+  if (browserMode === "vps") {
+    const cloud = getActiveCloud();
+    if (!invoke || !cloud?.endpoint || !cloud?.token) {
+      cur.readerMeta = "Cloud VPS belum dikonfigurasi (Endpoint/Token kosong).";
+      renderBrowser();
+      return;
+    }
+    cur.readerMeta = `Mengambil ${url} dari VPS...`;
+    cur.readerText = "";
+    renderBrowser();
+    try {
+      const res = await invoke("fetch_cloud_browser", { endpoint: cloud.endpoint, token: cloud.token, url });
+      if (res?.type === "browser_page") {
+        cur.url = res.url || url;
+        cur.title = (res.title || cur.title).slice(0, 24);
+        cur.readerMeta = `${res.title} · HTTP ${res.status} · ${res.url}`;
+        cur.readerText = res.text_preview || "(Konten teks kosong)";
+      } else {
+        cur.readerMeta = res?.text || "Gagal memuat halaman.";
+      }
+    } catch (err) {
+      cur.readerMeta = String(err);
+    }
+    renderBrowser();
+  } else {
+    el("browser-frame").src = cur.url;
+  }
+}
+
+el("browser-url-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  openBrowserUrl(el("browser-url-input").value, true);
+});
+
+el("browser-new-tab-btn").addEventListener("click", () => {
+  const id = `tab-${Date.now()}`;
+  browserTabs.push({ id, url: "https://example.com", title: "New Tab", history: ["https://example.com"], histIdx: 0, readerText: "", readerMeta: "" });
+  activeBrowserTabId = id;
+  renderBrowser();
+});
+
+el("browser-back-btn").addEventListener("click", () => {
+  const cur = getActiveBrowserTab();
+  if (cur.histIdx > 0) {
+    cur.histIdx -= 1;
+    openBrowserUrl(cur.history[cur.histIdx], false);
+  }
+});
+
+el("browser-reload-btn").addEventListener("click", () => {
+  const cur = getActiveBrowserTab();
+  openBrowserUrl(cur.url, false);
+});
+
+el("browser-mode-live").addEventListener("click", () => {
+  browserMode = "live";
+  renderBrowser();
+});
+
+el("browser-mode-vps").addEventListener("click", () => {
+  browserMode = "vps";
+  openBrowserUrl(getActiveBrowserTab().url, false);
+});
+
+el("browser-ask-read-btn").addEventListener("click", () => {
+  const cur = getActiveBrowserTab();
+  const excerpt = cur.readerText ? `\n\nCuplikan halaman:\n${cur.readerText.slice(0, 2000)}` : "";
+  showScreen("chat");
+  submitPrompt(`Baca dan ringkas isi halaman ini: ${cur.url}${excerpt}`);
+});
+
+el("browser-ask-vps-btn").addEventListener("click", () => {
+  const cur = getActiveBrowserTab();
+  showScreen("chat");
+  el("prompt-input").value = `Buka dan cek halaman ${cur.url} dari VPS, lalu `;
+  el("prompt-input").focus();
 });
 
 init();

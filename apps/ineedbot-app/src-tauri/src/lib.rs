@@ -232,6 +232,11 @@ async fn list_cloud_skills(endpoint: String, token: String) -> Result<AgentEvent
 }
 
 #[tauri::command]
+async fn fetch_cloud_browser(endpoint: String, token: String, url: String) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::BrowserFetch { url }).await
+}
+
+#[tauri::command]
 async fn run_cloud_workflow(
     app: AppHandle,
     session_id: String,
@@ -567,6 +572,7 @@ pub fn run() {
             save_cloud_workflow,
             run_cloud_workflow,
             list_cloud_skills,
+            fetch_cloud_browser,
             send_prompt,
         ])
         .run(tauri::generate_context!())

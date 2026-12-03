@@ -8,7 +8,7 @@
   </head>
   <body>
     <div id="app">
-      <!-- SCREEN 1: HOME / THREADS (OpenBot-style) -->
+      <!-- SCREEN 1: HOME / THREADS -->
       <section id="view-threads" class="screen active">
         <header class="top-actions safe-top">
           <button id="open-drawer-btn" class="circle-btn" aria-label="Menu">
@@ -34,7 +34,7 @@
         </footer>
       </section>
 
-      <!-- SCREEN 2: CHAT THREAD (OpenBot-style floating pill header + Thought steps) -->
+      <!-- SCREEN 2: CHAT THREAD -->
       <section id="view-chat" class="screen">
         <header class="chat-header safe-top">
           <button id="chat-back-btn" class="circle-btn" aria-label="Kembali">
@@ -208,12 +208,13 @@
             <div class="row-actions">
               <button id="save-agent-btn" class="primary-btn">Simpan Agent</button>
               <button id="sync-agent-md-btn" class="secondary-btn">Sync Cloud</button>
+              <button id="delete-agent-btn" type="button" class="secondary-btn">Hapus</button>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- SCREEN 8: SERVER SETTINGS (OpenBot-style) -->
+      <!-- SCREEN 8: SERVER SETTINGS -->
       <section id="view-settings" class="screen">
         <header class="sub-header safe-top">
           <button class="circle-btn back-home">
@@ -227,7 +228,7 @@
             <h4>Tema Tampilan</h4>
             <label>Theme
               <select id="cfg-theme">
-                <option value="light">Light (OpenBot)</option>
+                <option value="light">Light</option>
                 <option value="dark">Dark</option>
               </select>
             </label>
@@ -261,7 +262,49 @@
         </div>
       </section>
 
-      <!-- LEFT DRAWER (OpenBot-style) -->
+      <!-- SCREEN 9: BROWSER AGENT -->
+      <section id="view-browser" class="screen">
+        <header class="sub-header safe-top">
+          <button class="circle-btn back-home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <h3>Browser</h3>
+          <button id="browser-new-tab-btn" type="button" class="pill-btn">+ Tab</button>
+        </header>
+        <div id="browser-tabs" class="browser-tabs"></div>
+        <form id="browser-url-form" class="browser-bar">
+          <button id="browser-back-btn" type="button" class="circle-btn" aria-label="Back">←</button>
+          <input id="browser-url-input" type="text" placeholder="https://example.com" />
+          <button id="browser-reload-btn" type="button" class="circle-btn" aria-label="Reload">↻</button>
+          <button type="submit" class="primary-btn" style="width:auto;padding:7px 12px">Buka</button>
+        </form>
+        <div class="browser-mode-row">
+          <button id="browser-mode-live" type="button" class="seg-btn active">Live</button>
+          <button id="browser-mode-vps" type="button" class="seg-btn">VPS Reader</button>
+        </div>
+        <div class="browser-body">
+          <iframe id="browser-frame" class="browser-frame" src="about:blank"></iframe>
+          <div id="browser-reader" class="browser-reader hidden">
+            <div id="browser-reader-meta" class="muted" style="margin-bottom:8px"></div>
+            <pre id="browser-reader-text" class="browser-reader-text"></pre>
+          </div>
+        </div>
+        <div class="browser-actions safe-bottom">
+          <button id="browser-ask-read-btn" type="button" class="secondary-btn">Baca Halaman</button>
+          <button id="browser-ask-vps-btn" type="button" class="primary-btn">Suruh Agent di VPS</button>
+        </div>
+      </section>
+
+      <!-- HTML CODE PREVIEW MODAL -->
+      <div id="html-preview-modal" class="html-modal hidden">
+        <div class="html-modal-head safe-top">
+          <strong>HTML Preview</strong>
+          <button id="close-html-preview-btn" type="button" class="secondary-btn">Tutup</button>
+        </div>
+        <iframe id="html-preview-frame" class="html-modal-frame" sandbox="allow-scripts"></iframe>
+      </div>
+
+      <!-- LEFT DRAWER -->
       <div id="drawer-overlay" class="drawer-overlay hidden">
         <aside class="drawer safe-top safe-bottom">
           <div class="drawer-head">
@@ -297,6 +340,10 @@
             <button class="drawer-item" data-nav="control">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
               <span>Control computer</span>
+            </button>
+            <button class="drawer-item" data-nav="browser">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+              <span>Browser</span>
             </button>
             <button class="drawer-item" data-nav="agents">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
