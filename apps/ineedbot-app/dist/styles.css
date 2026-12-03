@@ -502,6 +502,12 @@ svg {
   gap: 8px;
 }
 
+.scroll-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .item-card,
 .card-box {
   background: var(--surface);

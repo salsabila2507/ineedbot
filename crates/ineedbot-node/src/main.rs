@@ -75,6 +75,7 @@ async fn main() {
         .route("/health", get(health_handler))
         .route("/ports", get(ports_handler))
         .route("/proxy/:port", any(proxy_root_handler))
+        .route("/proxy/:port/", any(proxy_root_handler))
         .route("/proxy/:port/*path", any(proxy_path_handler))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
