@@ -78,6 +78,32 @@ pub struct CloudProfile {
     pub token: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    #[default]
+    Ask,
+    AlwaysAsk,
+    Turbo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultEntry {
+    pub id: String,
+    pub label: String,
+    pub key_name: String,
+    pub secret: String,
+    /// "shared" | "agent"
+    pub scope: String,
+    pub agent_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentProfile {
     pub id: String,
@@ -88,6 +114,8 @@ pub struct AgentProfile {
     pub model_override: Option<String>,
     #[serde(default)]
     pub enabled_skills: Vec<String>,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,27 +173,69 @@ pub struct SkillItem {
 pub enum ClientEnvelope {
     RunTask {
         session_id: String,
+        #[serde(default)]
+        agent_id: Option<String>,
         prompt: String,
         byok: ByokConfig,
         #[serde(default)]
         agent_md: String,
         #[serde(default)]
+        memory: String,
+        #[serde(default)]
+        history: Vec<ChatMessage>,
+        #[serde(default)]
+        vault_hints: Vec<String>,
+        #[serde(default)]
+        permission_mode: PermissionMode,
+        #[serde(default)]
+        approved: bool,
+        #[serde(default)]
         attachments: Vec<AttachmentPayload>,
     },
     TermExec {
         cmd: String,
+        #[serde(default)]
+        agent_id: Option<String>,
     },
     ListPorts,
     ListFiles {
         #[serde(default)]
         subpath: String,
+        #[serde(default)]
+        agent_id: Option<String>,
     },
     ReadFile {
         path: String,
+        #[serde(default)]
+        agent_id: Option<String>,
     },
-    ReadAgentMd,
+    ReadAgentMd {
+        #[serde(default)]
+        agent_id: Option<String>,
+    },
     WriteAgentMd {
         content: String,
+        #[serde(default)]
+        agent_id: Option<String>,
+    },
+    ReadMemory {
+        #[serde(default)]
+        agent_id: Option<String>,
+    },
+    WriteMemory {
+        content: String,
+        #[serde(default)]
+        agent_id: Option<String>,
+    },
+    ListVault {
+        #[serde(default)]
+        agent_id: Option<String>,
+    },
+    SaveVault {
+        entry: VaultEntry,
+    },
+    DeleteVault {
+        id: String,
     },
     ListSchedules,
     SaveSchedule {
@@ -243,6 +313,13 @@ pub enum AgentEvent {
     AgentMdContent {
         content: String,
     },
+    MemoryContent {
+        agent_id: String,
+        content: String,
+    },
+    VaultList {
+        entries: Vec<VaultEntry>,
+    },
     SchedulesList {
         jobs: Vec<ScheduleJob>,
     },
@@ -299,5 +376,44 @@ mod tests {
         let raw = serde_json::to_string(&env).unwrap();
         let dec: ClientEnvelope = serde_json::from_str(&raw).unwrap();
         assert!(matches!(dec, ClientEnvelope::SaveSchedule { .. }));
+    }
+
+    #[test]
+    fn roundtrip_vault_and_history_task() {
+        let env = ClientEnvelope::RunTask {
+            session_id: "s-1".into(),
+            agent_id: Some("agent-1".into()),
+            prompt: "cek port".into(),
+            byok: ByokConfig {
+                provider: ProviderKind::OpenAi,
+                api_key: "k".into(),
+                model: "m".into(),
+                base_url: None,
+            },
+            agent_md: "rules".into(),
+            memory: "user prefers port 8090".into(),
+            history: vec![ChatMessage { role: "user".into(), content: "buat web".into() }],
+            vault_hints: vec!["SMTP_PASS (shared)".into()],
+            permission_mode: PermissionMode::Ask,
+            approved: false,
+            attachments: vec![],
+        };
+        let raw = serde_json::to_string(&env).unwrap();
+        let dec: ClientEnvelope = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(dec, ClientEnvelope::RunTask { .. }));
+
+        let v = ClientEnvelope::SaveVault {
+            entry: VaultEntry {
+                id: "v1".into(),
+                label: "Gmail".into(),
+                key_name: "SMTP_USER".into(),
+                secret: "sec".into(),
+                scope: "agent".into(),
+                agent_id: Some("agent-1".into()),
+            },
+        };
+        let vraw = serde_json::to_string(&v).unwrap();
+        let vdec: ClientEnvelope = serde_json::from_str(&vraw).unwrap();
+        assert!(matches!(vdec, ClientEnvelope::SaveVault { .. }));
     }
 }

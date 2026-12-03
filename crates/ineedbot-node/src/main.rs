@@ -287,8 +287,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             ClientEnvelope::Ping => {
                 let _ = ev_tx.send(AgentEvent::Pong).await;
             }
-            ClientEnvelope::TermExec { cmd } => {
-                let workdir = state.workdir.clone();
+            ClientEnvelope::TermExec { cmd, agent_id } => {
+                let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
                 let tx = ev_tx.clone();
                 tokio::spawn(async move {
                     let (stdout, stderr, exit_code) = workspace::exec_shell(&workdir, &cmd).await;
@@ -308,32 +308,87 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     let _ = tx.send(AgentEvent::PortsList { ports }).await;
                 });
             }
-            ClientEnvelope::ListFiles { subpath } => {
-                let entries = workspace::list_workspace_files(&state.workdir, &subpath);
+            ClientEnvelope::ListFiles { subpath, agent_id } => {
+                let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
+                let entries = workspace::list_workspace_files(&workdir, &subpath);
                 let _ = ev_tx
                     .send(AgentEvent::FilesList { subpath, entries })
                     .await;
             }
-            ClientEnvelope::ReadFile { path } => match workspace::read_workspace_file(&state.workdir, &path) {
-                Ok(content) => {
-                    let _ = ev_tx.send(AgentEvent::FileContent { path, content }).await;
+            ClientEnvelope::ReadFile { path, agent_id } => {
+                let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
+                match workspace::read_workspace_file(&workdir, &path) {
+                    Ok(content) => {
+                        let _ = ev_tx.send(AgentEvent::FileContent { path, content }).await;
+                    }
+                    Err(err) => {
+                        let _ = ev_tx
+                            .send(AgentEvent::Error {
+                                session_id: "file".into(),
+                                text: err,
+                            })
+                            .await;
+                    }
                 }
-                Err(err) => {
-                    let _ = ev_tx
-                        .send(AgentEvent::Error {
-                            session_id: "file".into(),
-                            text: err,
-                        })
-                        .await;
-                }
-            },
-            ClientEnvelope::ReadAgentMd => {
-                let content = workspace::read_agent_md(&state.workdir);
+            }
+            ClientEnvelope::ReadAgentMd { agent_id } => {
+                let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
+                let content = workspace::read_agent_md(&workdir);
                 let _ = ev_tx.send(AgentEvent::AgentMdContent { content }).await;
             }
-            ClientEnvelope::WriteAgentMd { content } => {
-                let _ = workspace::write_agent_md(&state.workdir, &content);
+            ClientEnvelope::WriteAgentMd { content, agent_id } => {
+                let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
+                let _ = workspace::write_agent_md(&workdir, &content);
                 let _ = ev_tx.send(AgentEvent::AgentMdContent { content }).await;
+            }
+            ClientEnvelope::ReadMemory { agent_id } => {
+                let aid = agent_id.clone().unwrap_or_else(|| "agent-default".to_string());
+                let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
+                let content = workspace::read_memory_md(&workdir);
+                let _ = ev_tx
+                    .send(AgentEvent::MemoryContent {
+                        agent_id: aid,
+                        content,
+                    })
+                    .await;
+            }
+            ClientEnvelope::WriteMemory { content, agent_id } => {
+                let aid = agent_id.clone().unwrap_or_else(|| "agent-default".to_string());
+                let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
+                let _ = workspace::write_memory_md(&workdir, &content);
+                let _ = ev_tx
+                    .send(AgentEvent::MemoryContent {
+                        agent_id: aid,
+                        content,
+                    })
+                    .await;
+            }
+            ClientEnvelope::ListVault { agent_id } => {
+                let all = store::load_vault(&state.workdir);
+                let entries = match agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(aid) => all
+                        .into_iter()
+                        .filter(|e| e.scope == "shared" || e.agent_id.as_deref() == Some(aid))
+                        .collect(),
+                    None => all,
+                };
+                let _ = ev_tx.send(AgentEvent::VaultList { entries }).await;
+            }
+            ClientEnvelope::SaveVault { entry } => {
+                let mut entries = store::load_vault(&state.workdir);
+                if let Some(existing) = entries.iter_mut().find(|e| e.id == entry.id) {
+                    *existing = entry;
+                } else {
+                    entries.push(entry);
+                }
+                store::save_vault(&state.workdir, &entries);
+                let _ = ev_tx.send(AgentEvent::VaultList { entries }).await;
+            }
+            ClientEnvelope::DeleteVault { id } => {
+                let mut entries = store::load_vault(&state.workdir);
+                entries.retain(|e| e.id != id);
+                store::save_vault(&state.workdir, &entries);
+                let _ = ev_tx.send(AgentEvent::VaultList { entries }).await;
             }
             ClientEnvelope::ListSchedules => {
                 let jobs = store::load_schedules(&state.workdir);
@@ -409,23 +464,91 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             }
             ClientEnvelope::RunTask {
                 session_id,
+                agent_id,
                 prompt,
                 byok,
                 agent_md,
+                memory,
+                history,
+                vault_hints,
+                permission_mode,
+                approved,
                 attachments,
             } => {
                 let st = state.clone();
                 let tx = ev_tx.clone();
                 tokio::spawn(async move {
-                    let saved = workspace::save_attachments(&st.workdir, &attachments);
+                    let agent_dir = workspace::agent_workdir(&st.workdir, agent_id.as_deref());
+                    let saved = workspace::save_attachments(&agent_dir, &attachments);
+                    let disk_agent_md = workspace::read_agent_md(&agent_dir);
+                    let disk_memory = workspace::read_memory_md(&agent_dir);
+                    let ports = workspace::list_listening_ports().await;
+                    let vault_entries = store::load_vault(&st.workdir);
+                    let aid = agent_id.as_deref().unwrap_or("agent-default");
                     let mut composed_prompt = String::new();
-                    if !agent_md.trim().is_empty() {
+
+                    composed_prompt.push_str("[App & Environment Context]\n");
+                    composed_prompt.push_str(&format!("- Agent ID: {aid}\n"));
+                    composed_prompt.push_str(&format!("- Workspace Agent Anda: {}\n", agent_dir.display()));
+                    composed_prompt.push_str("- Anda berjalan di aplikasi mobile ineedbot yang memiliki fitur: Browser in-app per agent, Control computer (Terminal, Files di workspace Anda, Ports & Preview via /proxy/:port/), Memory per agent, dan Vault credential.\n");
+                    composed_prompt.push_str("- Pahami bahasa Indonesia santai/singkat (misal 'grop/taruh ke port', 'landing page tadi', 'buka google'). Selalu cek isi workspace atau port aktif secara proaktif sebelum bertanya balik.\n");
+                    composed_prompt.push_str("- Jika user meminta membuka situs/URL di browser, sertakan tag `[OPEN_BROWSER:https://...]` di jawaban Anda agar tab Browser APK langsung membukanya.\n");
+                    composed_prompt.push_str("- Jika ada fakta/preferensi penting yang perlu diingat lintas sesi, tambahkan tag `[MEMORY_ADD:ringkasan singkat]`.\n");
+                    composed_prompt.push_str(&format!("- Mode Permission: {:?} (approved={}). Jika belum approved dan aksi bersifat eksternal/sensitif (seperti kirim email atau hapus massal), tampilkan draft preview dulu.\n\n", permission_mode, approved));
+
+                    if !ports.is_empty() {
+                        composed_prompt.push_str("[Listening Ports Currently Active]\n");
+                        for p in &ports {
+                            composed_prompt.push_str(&format!("- Port {} ({}) -> preview {}\n", p.port, p.process, p.preview_path));
+                        }
+                        composed_prompt.push('\n');
+                    }
+
+                    let eff_md = if !agent_md.trim().is_empty() { agent_md.trim() } else { disk_agent_md.trim() };
+                    if !eff_md.is_empty() {
                         composed_prompt.push_str("[AGENT.md Instructions]\n");
-                        composed_prompt.push_str(agent_md.trim());
+                        composed_prompt.push_str(eff_md);
                         composed_prompt.push_str("\n\n");
                     }
+
+                    let eff_mem = if !memory.trim().is_empty() { memory.trim() } else { disk_memory.trim() };
+                    if !eff_mem.is_empty() {
+                        composed_prompt.push_str("[Agent Memory]\n");
+                        composed_prompt.push_str(eff_mem);
+                        composed_prompt.push_str("\n\n");
+                    }
+
+                    let mut v_lines: Vec<String> = vault_entries
+                        .into_iter()
+                        .filter(|e| e.scope == "shared" || e.agent_id.as_deref() == Some(aid))
+                        .map(|e| format!("- {} (key: {}, scope: {})", e.label, e.key_name, e.scope))
+                        .collect();
+                    for h in vault_hints {
+                        if !v_lines.contains(&h) {
+                            v_lines.push(h);
+                        }
+                    }
+                    if !v_lines.is_empty() {
+                        composed_prompt.push_str("[Vault Credentials Available (jangan tampilkan secret ke chat)]\n");
+                        for line in v_lines {
+                            composed_prompt.push_str(&line);
+                            composed_prompt.push('\n');
+                        }
+                        composed_prompt.push('\n');
+                    }
+
+                    if !history.is_empty() {
+                        composed_prompt.push_str("[Conversation History in This Session]\n");
+                        let start = history.len().saturating_sub(14);
+                        for msg in &history[start..] {
+                            let snippet: String = msg.content.chars().take(1200).collect();
+                            composed_prompt.push_str(&format!("{}: {}\n", msg.role, snippet));
+                        }
+                        composed_prompt.push('\n');
+                    }
+
                     if !saved.is_empty() {
-                        composed_prompt.push_str("[Uploaded Attachments]\n");
+                        composed_prompt.push_str("[Uploaded Attachments in Your Workspace]\n");
                         for line in saved {
                             composed_prompt.push_str("- ");
                             composed_prompt.push_str(&line);
@@ -433,6 +556,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         }
                         composed_prompt.push('\n');
                     }
+                    composed_prompt.push_str("[Current User Message]\n");
                     composed_prompt.push_str(&prompt);
                     run_prompt_pipeline(st, session_id, composed_prompt, byok, tx).await;
                 });

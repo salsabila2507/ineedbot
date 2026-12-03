@@ -23,7 +23,10 @@
           </button>
         </header>
 
-        <div class="section-label">Agents &amp; Threads</div>
+        <div class="row-between" style="padding:0 16px 6px">
+          <div class="section-label" style="padding:0">Agents &amp; Threads</div>
+          <button id="new-thread-btn" type="button" class="pill-btn">+ Thread Baru</button>
+        </div>
         <div id="threads-list" class="threads-list"></div>
 
         <footer class="floating-bottom safe-bottom">
@@ -47,9 +50,14 @@
               <div id="chat-agent-sub" class="agent-pill-sub">Main chat · Lokal</div>
             </div>
           </div>
-          <button id="chat-tools-btn" class="circle-btn" aria-label="Control computer">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          </button>
+          <div class="row-actions" style="gap:6px">
+            <button id="chat-new-thread-btn" class="circle-btn" title="Thread Baru" aria-label="Thread Baru">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <button id="chat-tools-btn" class="circle-btn" aria-label="Control computer">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            </button>
+          </div>
         </header>
 
         <main id="chat-scroll" class="chat-scroll">
@@ -198,17 +206,40 @@
           <div id="agents-list" class="agent-grid"></div>
           <div class="card-box">
             <h4>Edit Agent Aktif</h4>
+            <div id="agent-workspace-badge" class="muted" style="font-size:12px">Workspace: -</div>
             <label>Nama <input id="ag-name" type="text" /></label>
             <label>Role <input id="ag-role" type="text" /></label>
+            <label>Model Khusus Agent
+              <div class="row-actions">
+                <input id="ag-model" type="text" placeholder="Kosong = ikut default" style="flex:1" />
+                <button id="fetch-ag-models-btn" type="button" class="secondary-btn">Fetch</button>
+              </div>
+              <select id="ag-model-select" class="hidden" style="margin-top:6px"></select>
+            </label>
+            <label>Permission Mode
+              <select id="ag-permission">
+                <option value="ask">Ask (Konfirmasi aksi sensitif)</option>
+                <option value="always_ask">Always Ask (Selalu minta izin)</option>
+                <option value="turbo">Turbo (Auto-approve)</option>
+              </select>
+            </label>
             <label>Warna Aksen <input id="ag-color" type="color" /></label>
             <label>Pilih Avatar InNeedHood</label>
             <div id="avatar-gallery" class="avatar-gallery"></div>
             <label>Atau Upload Avatar <input id="ag-avatar-file" type="file" accept="image/*" /></label>
             <label>AGENT.md <textarea id="ag-md" rows="4"></textarea></label>
             <div class="row-actions">
-              <button id="save-agent-btn" class="primary-btn">Simpan Agent</button>
-              <button id="sync-agent-md-btn" class="secondary-btn">Sync Cloud</button>
+              <button id="save-agent-btn" type="button" class="primary-btn">Simpan Agent</button>
+              <button id="sync-agent-md-btn" type="button" class="secondary-btn">Sync Cloud</button>
               <button id="delete-agent-btn" type="button" class="secondary-btn">Hapus</button>
+            </div>
+          </div>
+          <div class="card-box">
+            <h4>Memory Agent (MEMORY.md)</h4>
+            <textarea id="ag-memory" rows="4" placeholder="Catatan fakta & preferensi yang diingat agent di semua thread..."></textarea>
+            <div class="row-actions">
+              <button id="save-memory-btn" type="button" class="primary-btn">Simpan Memory</button>
+              <button id="sync-memory-btn" type="button" class="secondary-btn">Sync Cloud</button>
             </div>
           </div>
         </div>
@@ -245,8 +276,14 @@
               </select>
             </label>
             <label>API Key <input id="cfg-api-key" type="password" placeholder="sk-..." /></label>
-            <label>Model <input id="cfg-model" type="text" placeholder="gemini-2.5-flash" /></label>
             <label>Base URL <input id="cfg-base-url" type="text" placeholder="https://..." /></label>
+            <label>Model Default
+              <div class="row-actions">
+                <input id="cfg-model" type="text" placeholder="gemini-2.5-flash" style="flex:1" />
+                <button id="fetch-models-btn" type="button" class="secondary-btn">Fetch Models</button>
+              </div>
+              <select id="cfg-model-select" class="hidden" style="margin-top:6px"></select>
+            </label>
           </div>
           <div class="card-box">
             <h4>Cloud VPS (1 Server)</h4>
@@ -292,6 +329,33 @@
         <div class="browser-actions safe-bottom">
           <button id="browser-ask-read-btn" type="button" class="secondary-btn">Baca Halaman</button>
           <button id="browser-ask-vps-btn" type="button" class="primary-btn">Suruh Agent di VPS</button>
+        </div>
+      </section>
+
+      <!-- SCREEN 10: VAULT CREDENTIALS -->
+      <section id="view-vault" class="screen">
+        <header class="sub-header safe-top">
+          <button class="circle-btn back-home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <h3>Vault</h3>
+          <button id="refresh-vault-btn" type="button" class="secondary-btn">Sync</button>
+        </header>
+        <div class="scroll-pad safe-bottom">
+          <div class="card-box">
+            <h4>Tambah Credential</h4>
+            <label>Label <input id="vault-label" type="text" placeholder="Misal: Gmail SMTP / GitHub" /></label>
+            <label>Key / Username <input id="vault-key" type="text" placeholder="Misal: SMTP_USER / API_TOKEN" /></label>
+            <label>Secret / Password <input id="vault-secret" type="password" placeholder="Nilai rahasia..." /></label>
+            <label>Akses Agent
+              <select id="vault-scope">
+                <option value="shared">Shared (Semua Agent)</option>
+                <option value="agent">Khusus Agent Aktif</option>
+              </select>
+            </label>
+            <button id="save-vault-btn" type="button" class="primary-btn">Simpan ke Vault</button>
+          </div>
+          <div id="vault-list" class="card-list"></div>
         </div>
       </section>
 
@@ -347,12 +411,17 @@
             </button>
             <button class="drawer-item" data-nav="agents">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-              <span>Agents &amp; AGENT.md</span>
+              <span>Agents &amp; Memory</span>
+            </button>
+            <button class="drawer-item" data-nav="vault">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              <span>Vault</span>
             </button>
           </div>
         </aside>
         <div id="drawer-backdrop" class="drawer-backdrop"></div>
       </div>
+      <div id="toast" class="toast hidden"></div>
     </div>
     <script src="./app.js"></script>
   </body>

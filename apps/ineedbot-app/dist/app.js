@@ -33,9 +33,10 @@ const DEFAULT_SETTINGS = {
         accent_color: "#7C5CFC",
         image_data_url: null,
       },
-      agent_md: "Kamu adalah ineedbot, AI agent yang ringkas, akurat, dan siap membantu di Lokal maupun Cloud.",
+      agent_md: "Kamu adalah ineedbot, AI agent yang ringkas, akurat, inisiatif, dan siap membantu di Lokal maupun Cloud.",
       model_override: null,
       enabled_skills: [],
+      permission_mode: "ask",
     },
   ],
   active_agent_id: "agent-default",
@@ -45,10 +46,71 @@ let settings = structuredClone(DEFAULT_SETTINGS);
 let pendingAttachments = [];
 let activeBotBubble = null;
 let activeBotRaw = "";
+let activeStreamThreadId = null;
 let thoughtSteps = [];
 let activeThoughtEl = null;
 let currentSubpath = "";
+let threads = [];
+let activeThreadByAgent = {};
+let memoryByAgent = {};
+let vaultEntries = [];
 let currentSessionId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
+let toastTimer = null;
+
+function showToast(msg, isErr = false) {
+  const t = el("toast");
+  if (!t) return;
+  t.textContent = msg;
+  t.className = `toast${isErr ? " err" : ""}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add("hidden"), 2600);
+}
+
+function loadLocalStores() {
+  try { threads = JSON.parse(localStorage.getItem("ineedbot_threads_v4") || "[]"); } catch { threads = []; }
+  try { activeThreadByAgent = JSON.parse(localStorage.getItem("ineedbot_active_thread_v4") || "{}"); } catch { activeThreadByAgent = {}; }
+  try { memoryByAgent = JSON.parse(localStorage.getItem("ineedbot_memory_v4") || "{}"); } catch { memoryByAgent = {}; }
+  try { vaultEntries = JSON.parse(localStorage.getItem("ineedbot_vault_v4") || "[]"); } catch { vaultEntries = []; }
+}
+
+function saveThreads() {
+  localStorage.setItem("ineedbot_threads_v4", JSON.stringify(threads));
+  localStorage.setItem("ineedbot_active_thread_v4", JSON.stringify(activeThreadByAgent));
+}
+
+function saveMemoryStore() {
+  localStorage.setItem("ineedbot_memory_v4", JSON.stringify(memoryByAgent));
+}
+
+function saveVaultStore() {
+  localStorage.setItem("ineedbot_vault_v4", JSON.stringify(vaultEntries));
+}
+
+function getOrCreateThread(agentId, forceNew = false) {
+  if (!forceNew && activeThreadByAgent[agentId]) {
+    const found = threads.find((t) => t.id === activeThreadByAgent[agentId] && t.agentId === agentId);
+    if (found) return found;
+  }
+  if (!forceNew) {
+    const latest = threads.find((t) => t.agentId === agentId);
+    if (latest) {
+      activeThreadByAgent[agentId] = latest.id;
+      saveThreads();
+      return latest;
+    }
+  }
+  const t = {
+    id: crypto.randomUUID ? crypto.randomUUID() : `th-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    agentId,
+    title: "Chat Baru",
+    updatedAt: Date.now(),
+    messages: [],
+  };
+  threads.unshift(t);
+  activeThreadByAgent[agentId] = t.id;
+  saveThreads();
+  return t;
+}
 
 const el = (id) => document.getElementById(id);
 
@@ -168,34 +230,103 @@ function applySettingsToUI() {
 
   renderThreadsList();
   renderAgentsTab();
+  renderActiveChatThread();
 }
 
 function renderThreadsList() {
   const q = (el("thread-search-input").value || "").toLowerCase().trim();
   const wrap = el("threads-list");
   wrap.innerHTML = "";
-  settings.agents
-    .filter((a) => !q || a.name.toLowerCase().includes(q) || a.role.toLowerCase().includes(q))
-    .forEach((ag) => {
-      const row = document.createElement("div");
-      row.className = "thread-row";
-      row.innerHTML = `
-        <div class="avatar-md" style="background:${ag.avatar.accent_color}">
-          <img class="avatar-img" src="${avatarSrc(ag.avatar)}" alt="${ag.name}" />
+  const activeAgent = getActiveAgent();
+  const list = threads
+    .filter((t) => {
+      const ag = settings.agents.find((a) => a.id === t.agentId);
+      if (!ag) return false;
+      if (!q) return true;
+      const last = t.messages?.[t.messages.length - 1]?.text || "";
+      return t.title.toLowerCase().includes(q) || ag.name.toLowerCase().includes(q) || last.toLowerCase().includes(q);
+    })
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+  if (list.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.style.padding = "16px";
+    empty.textContent = `Belum ada thread tersimpan. Klik + Thread Baru untuk mulai chat dengan ${activeAgent.name}.`;
+    wrap.appendChild(empty);
+    return;
+  }
+
+  list.forEach((th) => {
+    const ag = settings.agents.find((a) => a.id === th.agentId) || activeAgent;
+    const lastMsg = th.messages?.[th.messages.length - 1]?.text || "Belum ada pesan";
+    const row = document.createElement("div");
+    row.className = "thread-row";
+    row.innerHTML = `
+      <div class="avatar-md" style="background:${ag.avatar.accent_color}">
+        <img class="avatar-img" src="${avatarSrc(ag.avatar)}" alt="${ag.name}" />
+      </div>
+      <div style="flex:1;min-width:0">
+        <div style="display:flex;justify-content:space-between;gap:6px;align-items:center">
+          <strong style="font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${th.title}</strong>
+          <span class="muted" style="font-size:11px;flex-shrink:0">${ag.name}</span>
         </div>
-        <div style="flex:1;min-width:0">
-          <div style="font-weight:700;font-size:15px">${ag.name}</div>
-          <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${ag.role}</div>
-        </div>
-      `;
-      row.addEventListener("click", async () => {
-        settings.active_agent_id = ag.id;
-        await persistSettings();
-        applySettingsToUI();
-        showScreen("chat");
-      });
-      wrap.appendChild(row);
+        <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${lastMsg.replace(/\n/g, " ")}</div>
+      </div>
+      <button type="button" class="thread-del-btn" aria-label="Hapus thread">×</button>
+    `;
+    row.addEventListener("click", async (ev) => {
+      if (ev.target.closest(".thread-del-btn")) {
+        threads = threads.filter((t) => t.id !== th.id);
+        if (activeThreadByAgent[th.agentId] === th.id) delete activeThreadByAgent[th.agentId];
+        saveThreads();
+        renderThreadsList();
+        renderActiveChatThread();
+        showToast("Thread dihapus");
+        return;
+      }
+      settings.active_agent_id = ag.id;
+      activeThreadByAgent[ag.id] = th.id;
+      saveThreads();
+      await persistSettings();
+      applySettingsToUI();
+      showScreen("chat");
     });
+    wrap.appendChild(row);
+  });
+}
+
+function renderActiveChatThread() {
+  const ag = getActiveAgent();
+  const th = getOrCreateThread(ag.id, false);
+  currentSessionId = th.id;
+  const box = el("messages");
+  box.innerHTML = "";
+  activeBotBubble = null;
+  activeBotRaw = "";
+  activeThoughtEl = null;
+  if (!th.messages || th.messages.length === 0) {
+    el("chat-empty").classList.remove("hidden");
+    return;
+  }
+  el("chat-empty").classList.add("hidden");
+  th.messages.forEach((m) => {
+    if (m.thoughtSteps && m.thoughtSteps.length) {
+      const w = document.createElement("div");
+      w.className = "thought-wrap";
+      const b = document.createElement("button");
+      b.className = "thought-pill";
+      b.textContent = `Thought · ${m.thoughtSteps.length} steps`;
+      const bd = document.createElement("div");
+      bd.className = "thought-body hidden";
+      bd.textContent = m.thoughtSteps.join("\n");
+      b.addEventListener("click", () => bd.classList.toggle("hidden"));
+      w.appendChild(b);
+      w.appendChild(bd);
+      box.appendChild(w);
+    }
+    appendMessage(m.role, m.text, !!m.isError);
+  });
 }
 
 function renderAgentsTab() {
@@ -222,10 +353,14 @@ function renderAgentsTab() {
   });
 
   const cur = getActiveAgent();
+  el("agent-workspace-badge").textContent = `Workspace ID: workspaces/${cur.id}/`;
   el("ag-name").value = cur.name;
   el("ag-role").value = cur.role;
+  el("ag-model").value = cur.model_override || "";
+  el("ag-permission").value = cur.permission_mode || "ask";
   el("ag-color").value = cur.avatar.accent_color || "#7C5CFC";
   el("ag-md").value = cur.agent_md || "";
+  el("ag-memory").value = memoryByAgent[cur.id] || "";
   el("delete-agent-btn").disabled = settings.agents.length <= 1;
 
   const gal = el("avatar-gallery");
@@ -302,7 +437,37 @@ async function persistSettings() {
   }
 }
 
+function processAgentDirectives(agentId, text) {
+  const clean = String(text || "");
+  const openMatches = [...clean.matchAll(/\[OPEN_BROWSER:([^\]]+)\]/gi)];
+  openMatches.forEach((m) => {
+    const url = (m[1] || "").trim();
+    if (url) {
+      openBrowserUrlForAgent(agentId, url);
+      showToast(`Membuka di Browser: ${url}`);
+    }
+  });
+
+  const memMatches = [...clean.matchAll(/\[MEMORY_ADD:([^\]]+)\]/gi)];
+  if (memMatches.length) {
+    const curMem = (memoryByAgent[agentId] || "").trim();
+    const additions = memMatches.map((m) => `- ${m[1].trim()}`).join("\n");
+    memoryByAgent[agentId] = curMem ? `${curMem}\n${additions}` : additions;
+    saveMemoryStore();
+    if (el("ag-memory") && settings.active_agent_id === agentId) {
+      el("ag-memory").value = memoryByAgent[agentId];
+    }
+    const cloud = getActiveCloud();
+    if (settings.mode === "cloud" && invoke && cloud?.endpoint && cloud?.token) {
+      invoke("sync_cloud_memory", { endpoint: cloud.endpoint, token: cloud.token, agentId, writeContent: memoryByAgent[agentId] }).catch(() => {});
+    }
+    showToast("Memory agent diperbarui");
+  }
+  return clean;
+}
+
 async function init() {
+  loadLocalStores();
   if (invoke) {
     try {
       settings = await invoke("load_settings");
@@ -337,14 +502,30 @@ async function init() {
         renderBotBubble(activeBotBubble, activeBotRaw);
         el("chat-scroll").scrollTop = el("chat-scroll").scrollHeight;
       } else if (payload.type === "done") {
-        if (activeBotBubble && !activeBotRaw && payload.text) {
-          renderBotBubble(activeBotBubble, payload.text);
+        const finalText = activeBotRaw || payload.text || "";
+        if (activeBotBubble && finalText) {
+          renderBotBubble(activeBotBubble, finalText);
         }
+        const agId = settings.active_agent_id;
+        const th = threads.find((t) => t.id === (activeStreamThreadId || currentSessionId));
+        if (th && finalText) {
+          th.messages.push({ role: "assistant", text: finalText, thoughtSteps: [...thoughtSteps] });
+          th.updatedAt = Date.now();
+          saveThreads();
+          renderThreadsList();
+        }
+        if (finalText) processAgentDirectives(agId, finalText);
         activeBotBubble = null;
         activeBotRaw = "";
         activeThoughtEl = null;
       } else if (payload.type === "error") {
         appendMessage("bot", payload.text, true);
+        const th = threads.find((t) => t.id === (activeStreamThreadId || currentSessionId));
+        if (th) {
+          th.messages.push({ role: "assistant", text: payload.text, isError: true });
+          th.updatedAt = Date.now();
+          saveThreads();
+        }
         activeBotBubble = null;
         activeBotRaw = "";
         activeThoughtEl = null;
@@ -353,26 +534,110 @@ async function init() {
   }
 }
 
-async function submitPrompt(text) {
-  const prompt = text.trim();
-  if (!prompt && pendingAttachments.length === 0) return;
+function needsDraftApproval(agent, prompt) {
+  const mode = agent?.permission_mode || "ask";
+  if (mode === "turbo") return false;
+  if (mode === "always_ask") return true;
+  return /\b(kirim email|send email|hapus semua|rm -rf|deploy|publish|transfer|bayar|submit)\b/i.test(prompt);
+}
 
-  const label = pendingAttachments.length
-    ? `${prompt}\n[Lampiran: ${pendingAttachments.map((a) => a.name).join(", ")}]`
+function showDraftApprovalCard(prompt, attachments) {
+  el("chat-empty").classList.add("hidden");
+  const card = document.createElement("div");
+  card.className = "approval-card";
+  card.innerHTML = `
+    <div style="font-weight:700;font-size:13px">Draft Preview &amp; Approval</div>
+    <div class="muted">Periksa atau edit draft sebelum dijalankan oleh agent:</div>
+    <textarea class="approval-textarea" rows="3"></textarea>
+    <div class="row-actions">
+      <button type="button" class="secondary-btn ap-cancel">Cancel</button>
+      <button type="button" class="secondary-btn ap-edit">Edit</button>
+      <button type="button" class="primary-btn ap-send">Kirim / Jalankan</button>
+    </div>
+  `;
+  const ta = card.querySelector(".approval-textarea");
+  ta.value = prompt;
+  ta.readOnly = true;
+  card.querySelector(".ap-cancel").addEventListener("click", () => {
+    card.remove();
+    showToast("Aksi dibatalkan");
+  });
+  card.querySelector(".ap-edit").addEventListener("click", () => {
+    ta.readOnly = false;
+    ta.focus();
+  });
+  card.querySelector(".ap-send").addEventListener("click", () => {
+    const edited = ta.value.trim();
+    card.remove();
+    if (edited) submitPrompt(edited, attachments, true);
+  });
+  el("messages").appendChild(card);
+  el("chat-scroll").scrollTop = el("chat-scroll").scrollHeight;
+}
+
+async function submitPrompt(text, overrideAttachments = null, approved = false) {
+  const prompt = text.trim();
+  const atts = overrideAttachments || [...pendingAttachments];
+  if (!prompt && atts.length === 0) return;
+
+  const agent = getActiveAgent();
+  if (!approved && needsDraftApproval(agent, prompt)) {
+    el("prompt-input").value = "";
+    pendingAttachments = [];
+    renderAttachments();
+    showDraftApprovalCard(prompt, atts);
+    return;
+  }
+
+  const openMatch = prompt.match(/^(?:tolong\s+)?buka(?:kan)?\s+([^\s]+)$/i);
+  if (openMatch) {
+    const target = openMatch[1].toLowerCase() === "google" ? "https://www.google.com" : openMatch[1];
+    openBrowserUrlForAgent(agent.id, target);
+    showToast(`Membuka ${target} di Browser`);
+  }
+
+  const th = getOrCreateThread(agent.id, false);
+  currentSessionId = th.id;
+  activeStreamThreadId = th.id;
+
+  const label = atts.length
+    ? `${prompt}\n[Lampiran: ${atts.map((a) => a.name).join(", ")}]`
     : prompt;
   appendMessage("user", label);
   el("prompt-input").value = "";
 
-  const attachmentsToSend = [...pendingAttachments];
-  pendingAttachments = [];
-  renderAttachments();
+  const priorHistory = (th.messages || [])
+    .filter((m) => !m.isError)
+    .slice(-14)
+    .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.text }));
+
+  if (!th.title || th.title === "Chat Baru") {
+    th.title = (prompt || "Lampiran").slice(0, 40);
+  }
+  th.messages.push({ role: "user", text: label });
+  th.updatedAt = Date.now();
+  saveThreads();
+  renderThreadsList();
+
+  if (!overrideAttachments) {
+    pendingAttachments = [];
+    renderAttachments();
+  }
+
+  const vaultHints = vaultEntries
+    .filter((v) => v.scope === "shared" || v.agent_id === agent.id)
+    .map((v) => `- ${v.label} (key: ${v.key_name}, scope: ${v.scope})`);
 
   if (!invoke) return;
   try {
     await invoke("send_prompt", {
-      sessionId: currentSessionId,
+      sessionId: th.id,
       prompt: prompt || "Analisa lampiran berikut.",
-      attachments: attachmentsToSend,
+      attachments: atts,
+      history: priorHistory,
+      memory: memoryByAgent[agent.id] || "",
+      vaultHints,
+      approved,
       settings,
     });
   } catch (err) {
@@ -397,7 +662,26 @@ document.querySelectorAll(".drawer-item").forEach((btn) => {
     if (nav === "workflows") loadWorkflows();
     if (nav === "marketplace") loadSkills();
     if (nav === "browser") renderBrowser();
+    if (nav === "vault") loadVault();
+    if (nav === "agents") renderAgentsTab();
   });
+});
+
+el("new-thread-btn").addEventListener("click", () => {
+  const ag = getActiveAgent();
+  getOrCreateThread(ag.id, true);
+  renderThreadsList();
+  renderActiveChatThread();
+  showScreen("chat");
+  showToast(`Thread baru untuk ${ag.name}`);
+});
+
+el("chat-new-thread-btn").addEventListener("click", () => {
+  const ag = getActiveAgent();
+  getOrCreateThread(ag.id, true);
+  renderThreadsList();
+  renderActiveChatThread();
+  showToast(`Thread baru untuk ${ag.name}`);
 });
 
 // Threads search
@@ -504,7 +788,7 @@ async function runTermCmd(cmd) {
   const cloud = getActiveCloud();
   if (!invoke || !cloud) return;
   try {
-    const res = await invoke("exec_cloud_terminal", { endpoint: cloud.endpoint, token: cloud.token, cmd: clean });
+    const res = await invoke("exec_cloud_terminal", { endpoint: cloud.endpoint, token: cloud.token, cmd: clean, agentId: settings.active_agent_id });
     if (res.stdout) out.textContent += res.stdout;
     if (res.stderr) out.textContent += `[stderr] ${res.stderr}`;
     out.textContent += `[exit ${res.exit_code ?? 0}]\n`;
@@ -555,7 +839,7 @@ async function loadFiles(subpath) {
   const cloud = getActiveCloud();
   if (!invoke || !cloud) return;
   try {
-    const res = await invoke("list_cloud_files", { endpoint: cloud.endpoint, token: cloud.token, subpath: currentSubpath });
+    const res = await invoke("list_cloud_files", { endpoint: cloud.endpoint, token: cloud.token, subpath: currentSubpath, agentId: settings.active_agent_id });
     const list = el("files-list");
     list.innerHTML = "";
     (res.entries || []).forEach((ent) => {
@@ -566,7 +850,7 @@ async function loadFiles(subpath) {
         if (ent.is_dir) {
           loadFiles(ent.path);
         } else {
-          const f = await invoke("read_cloud_file", { endpoint: cloud.endpoint, token: cloud.token, path: ent.path });
+          const f = await invoke("read_cloud_file", { endpoint: cloud.endpoint, token: cloud.token, path: ent.path, agentId: settings.active_agent_id });
           el("file-viewer").textContent = f.content || "";
           el("file-viewer").classList.remove("hidden");
         }
@@ -688,13 +972,15 @@ el("new-agent-btn").addEventListener("click", async () => {
       accent_color: "#7C5CFC",
       image_data_url: null,
     },
-    agent_md: "Bantu pengguna dengan jelas dan ringkas.",
+    agent_md: "Kamu adalah AI agent yang ringkas, akurat, dan inisiatif.",
     model_override: null,
     enabled_skills: [],
+    permission_mode: "ask",
   });
   settings.active_agent_id = id;
   await persistSettings();
   applySettingsToUI();
+  showToast(`Agent ${idx} dibuat (workspace: workspaces/${id}/)`);
 });
 
 el("ag-avatar-file").addEventListener("change", (e) => {
@@ -706,6 +992,7 @@ el("ag-avatar-file").addEventListener("change", (e) => {
     cur.avatar.kind = "image";
     cur.avatar.image_data_url = String(reader.result || "");
     renderAgentsTab();
+    showToast("Avatar dipilih, klik Simpan Agent");
   };
   reader.readAsDataURL(file);
 });
@@ -714,25 +1001,214 @@ el("save-agent-btn").addEventListener("click", async () => {
   const cur = getActiveAgent();
   cur.name = el("ag-name").value.trim() || "ineedbot";
   cur.role = el("ag-role").value.trim();
+  cur.model_override = el("ag-model").value.trim() || null;
+  cur.permission_mode = el("ag-permission").value || "ask";
   cur.avatar.name = cur.name;
   cur.avatar.accent_color = el("ag-color").value;
   cur.agent_md = el("ag-md").value;
   await persistSettings();
   applySettingsToUI();
+  showToast(`Agent ${cur.name} tersimpan ✓`);
 });
 
 el("delete-agent-btn").addEventListener("click", async () => {
   if (settings.agents.length <= 1) return;
+  const removed = getActiveAgent()?.name;
   settings.agents = settings.agents.filter((a) => a.id !== settings.active_agent_id);
   settings.active_agent_id = settings.agents[0].id;
   await persistSettings();
   applySettingsToUI();
+  showToast(`Agent ${removed} dihapus`);
 });
 
 el("sync-agent-md-btn").addEventListener("click", async () => {
   const cloud = getActiveCloud();
-  if (!invoke || !cloud) return;
-  await invoke("sync_cloud_agent_md", { endpoint: cloud.endpoint, token: cloud.token, writeContent: el("ag-md").value });
+  if (!invoke || !cloud?.endpoint || !cloud?.token) {
+    showToast("Endpoint/Token Cloud belum diisi", true);
+    return;
+  }
+  const btn = el("sync-agent-md-btn");
+  btn.textContent = "Syncing...";
+  try {
+    await invoke("sync_cloud_agent_md", {
+      endpoint: cloud.endpoint,
+      token: cloud.token,
+      agentId: settings.active_agent_id,
+      writeContent: el("ag-md").value,
+    });
+    showToast("AGENT.md tersinkron ke workspace agent ✓");
+  } catch (err) {
+    showToast(`Sync gagal: ${err}`, true);
+  } finally {
+    btn.textContent = "Sync Cloud";
+  }
+});
+
+el("save-memory-btn").addEventListener("click", () => {
+  const cur = getActiveAgent();
+  memoryByAgent[cur.id] = el("ag-memory").value;
+  saveMemoryStore();
+  showToast(`Memory ${cur.name} tersimpan ✓`);
+});
+
+el("sync-memory-btn").addEventListener("click", async () => {
+  const cur = getActiveAgent();
+  memoryByAgent[cur.id] = el("ag-memory").value;
+  saveMemoryStore();
+  const cloud = getActiveCloud();
+  if (!invoke || !cloud?.endpoint || !cloud?.token) {
+    showToast("Memory tersimpan lokal (Cloud belum diisi)");
+    return;
+  }
+  const btn = el("sync-memory-btn");
+  btn.textContent = "Syncing...";
+  try {
+    await invoke("sync_cloud_memory", {
+      endpoint: cloud.endpoint,
+      token: cloud.token,
+      agentId: cur.id,
+      writeContent: el("ag-memory").value,
+    });
+    showToast("MEMORY.md tersinkron ke Cloud ✓");
+  } catch (err) {
+    showToast(`Sync memory gagal: ${err}`, true);
+  } finally {
+    btn.textContent = "Sync Cloud";
+  }
+});
+
+async function fetchModelsInto(selectEl, targetInputEl, byokCfg) {
+  if (!invoke) return;
+  try {
+    showToast("Mengambil daftar model...");
+    const models = await invoke("fetch_provider_models", { byok: byokCfg });
+    if (!models || models.length === 0) {
+      showToast("Tidak ada daftar model dari API ini", true);
+      return;
+    }
+    selectEl.innerHTML = `<option value="">-- Pilih dari ${models.length} model --</option>`;
+    models.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m;
+      opt.textContent = m;
+      selectEl.appendChild(opt);
+    });
+    selectEl.classList.remove("hidden");
+    showToast(`${models.length} model ditemukan ✓`);
+  } catch (err) {
+    showToast(String(err), true);
+  }
+}
+
+el("fetch-models-btn").addEventListener("click", () => {
+  fetchModelsInto(el("cfg-model-select"), el("cfg-model"), {
+    provider: el("cfg-provider").value,
+    api_key: el("cfg-api-key").value.trim(),
+    model: el("cfg-model").value.trim(),
+    base_url: el("cfg-base-url").value.trim() || null,
+  });
+});
+el("cfg-model-select").addEventListener("change", () => {
+  if (el("cfg-model-select").value) el("cfg-model").value = el("cfg-model-select").value;
+});
+
+el("fetch-ag-models-btn").addEventListener("click", () => {
+  fetchModelsInto(el("ag-model-select"), el("ag-model"), settings.byok);
+});
+el("ag-model-select").addEventListener("change", () => {
+  if (el("ag-model-select").value) el("ag-model").value = el("ag-model-select").value;
+});
+
+// Vault
+function renderVaultList() {
+  const list = el("vault-list");
+  list.innerHTML = "";
+  const cur = getActiveAgent();
+  const visible = vaultEntries.filter((v) => v.scope === "shared" || v.agent_id === cur.id);
+  if (visible.length === 0) {
+    list.innerHTML = `<div class="muted">Vault kosong untuk ${cur.name}.</div>`;
+    return;
+  }
+  visible.forEach((v) => {
+    const card = document.createElement("div");
+    card.className = "item-card";
+    card.innerHTML = `
+      <div style="min-width:0;flex:1">
+        <strong>${v.label}</strong>
+        <div class="muted">${v.key_name} · ${v.scope === "shared" ? "Shared" : cur.name}</div>
+      </div>
+      <div class="row-actions">
+        <button type="button" class="secondary-btn v-copy">Copy</button>
+        <button type="button" class="secondary-btn v-del">Hapus</button>
+      </div>
+    `;
+    card.querySelector(".v-copy").addEventListener("click", () => {
+      copyText(v.secret);
+      showToast(`Secret ${v.label} disalin`);
+    });
+    card.querySelector(".v-del").addEventListener("click", async () => {
+      vaultEntries = vaultEntries.filter((x) => x.id !== v.id);
+      saveVaultStore();
+      renderVaultList();
+      const cloud = getActiveCloud();
+      if (settings.mode === "cloud" && invoke && cloud?.endpoint && cloud?.token) {
+        invoke("delete_cloud_vault", { endpoint: cloud.endpoint, token: cloud.token, id: v.id }).catch(() => {});
+      }
+      showToast("Credential dihapus");
+    });
+    list.appendChild(card);
+  });
+}
+
+async function loadVault() {
+  const cloud = getActiveCloud();
+  if (settings.mode === "cloud" && invoke && cloud?.endpoint && cloud?.token) {
+    try {
+      const res = await invoke("list_cloud_vault", { endpoint: cloud.endpoint, token: cloud.token, agentId: settings.active_agent_id });
+      if (res?.entries) {
+        vaultEntries = res.entries;
+        saveVaultStore();
+      }
+    } catch {}
+  }
+  renderVaultList();
+}
+
+el("refresh-vault-btn").addEventListener("click", async () => {
+  await loadVault();
+  showToast("Vault disinkronkan ✓");
+});
+
+el("save-vault-btn").addEventListener("click", async () => {
+  const label = el("vault-label").value.trim();
+  const key_name = el("vault-key").value.trim();
+  const secret = el("vault-secret").value;
+  const scope = el("vault-scope").value;
+  if (!label || !key_name || !secret) {
+    showToast("Lengkapi Label, Key, dan Secret", true);
+    return;
+  }
+  const entry = {
+    id: `vault-${Date.now()}`,
+    label,
+    key_name,
+    secret,
+    scope,
+    agent_id: scope === "agent" ? settings.active_agent_id : null,
+  };
+  vaultEntries.push(entry);
+  saveVaultStore();
+  el("vault-label").value = "";
+  el("vault-key").value = "";
+  el("vault-secret").value = "";
+  renderVaultList();
+  const cloud = getActiveCloud();
+  if (settings.mode === "cloud" && invoke && cloud?.endpoint && cloud?.token) {
+    try {
+      await invoke("save_cloud_vault", { endpoint: cloud.endpoint, token: cloud.token, entry });
+    } catch {}
+  }
+  showToast(`Credential ${label} disimpan ke Vault ✓`);
 });
 
 // Server Settings
@@ -762,18 +1238,27 @@ el("save-settings-btn").addEventListener("click", async () => {
   }
   await persistSettings();
   applySettingsToUI();
+  showToast("Pengaturan tersimpan ✓");
   showScreen("threads");
 });
 
-// Browser Agent
-let browserTabs = [
-  { id: "tab-1", url: "https://example.com", title: "example.com", history: ["https://example.com"], histIdx: 0, readerText: "", readerMeta: "" },
-];
-let activeBrowserTabId = "tab-1";
+// Browser Agent (terisolasi per agent_id)
+const browserByAgent = {};
 let browserMode = "live"; // "live" | "vps"
 
-function getActiveBrowserTab() {
-  return browserTabs.find((t) => t.id === activeBrowserTabId) || browserTabs[0];
+function getBrowserState(agentId = settings.active_agent_id) {
+  if (!browserByAgent[agentId]) {
+    browserByAgent[agentId] = {
+      tabs: [{ id: "tab-1", url: "https://example.com", title: "example.com", history: ["https://example.com"], histIdx: 0, readerText: "", readerMeta: "" }],
+      activeTabId: "tab-1",
+    };
+  }
+  return browserByAgent[agentId];
+}
+
+function getActiveBrowserTab(agentId = settings.active_agent_id) {
+  const st = getBrowserState(agentId);
+  return st.tabs.find((t) => t.id === st.activeTabId) || st.tabs[0];
 }
 
 function normalizeUrl(raw) {
@@ -785,20 +1270,21 @@ function normalizeUrl(raw) {
 }
 
 function renderBrowser() {
+  const st = getBrowserState();
   const strip = el("browser-tabs");
   strip.innerHTML = "";
-  browserTabs.forEach((tab) => {
+  st.tabs.forEach((tab) => {
     const btn = document.createElement("div");
-    btn.className = `browser-tab ${tab.id === activeBrowserTabId ? "active" : ""}`;
-    btn.innerHTML = `<span>${tab.title || "Tab"}</span>${browserTabs.length > 1 ? '<span class="tab-close" style="opacity:.7">×</span>' : ""}`;
+    btn.className = `browser-tab ${tab.id === st.activeTabId ? "active" : ""}`;
+    btn.innerHTML = `<span>${tab.title || "Tab"}</span>${st.tabs.length > 1 ? '<span class="tab-close" style="opacity:.7">×</span>' : ""}`;
     btn.addEventListener("click", (ev) => {
       if (ev.target.classList.contains("tab-close")) {
-        browserTabs = browserTabs.filter((t) => t.id !== tab.id);
-        activeBrowserTabId = browserTabs[0].id;
+        st.tabs = st.tabs.filter((t) => t.id !== tab.id);
+        st.activeTabId = st.tabs[0].id;
         renderBrowser();
         return;
       }
-      activeBrowserTabId = tab.id;
+      st.activeTabId = tab.id;
       renderBrowser();
     });
     strip.appendChild(btn);
@@ -820,8 +1306,8 @@ function renderBrowser() {
   }
 }
 
-async function openBrowserUrl(rawUrl, pushHist = true) {
-  const cur = getActiveBrowserTab();
+async function openBrowserUrlForAgent(agentId, rawUrl, pushHist = true) {
+  const cur = getActiveBrowserTab(agentId);
   const url = normalizeUrl(rawUrl);
   cur.url = url;
   try {
@@ -834,18 +1320,18 @@ async function openBrowserUrl(rawUrl, pushHist = true) {
     cur.history.push(url);
     cur.histIdx = cur.history.length - 1;
   }
-  renderBrowser();
+  if (agentId === settings.active_agent_id) renderBrowser();
 
   if (browserMode === "vps") {
     const cloud = getActiveCloud();
     if (!invoke || !cloud?.endpoint || !cloud?.token) {
       cur.readerMeta = "Cloud VPS belum dikonfigurasi (Endpoint/Token kosong).";
-      renderBrowser();
+      if (agentId === settings.active_agent_id) renderBrowser();
       return;
     }
     cur.readerMeta = `Mengambil ${url} dari VPS...`;
     cur.readerText = "";
-    renderBrowser();
+    if (agentId === settings.active_agent_id) renderBrowser();
     try {
       const res = await invoke("fetch_cloud_browser", { endpoint: cloud.endpoint, token: cloud.token, url });
       if (res?.type === "browser_page") {
@@ -859,10 +1345,14 @@ async function openBrowserUrl(rawUrl, pushHist = true) {
     } catch (err) {
       cur.readerMeta = String(err);
     }
-    renderBrowser();
-  } else {
+    if (agentId === settings.active_agent_id) renderBrowser();
+  } else if (agentId === settings.active_agent_id) {
     el("browser-frame").src = cur.url;
   }
+}
+
+async function openBrowserUrl(rawUrl, pushHist = true) {
+  return openBrowserUrlForAgent(settings.active_agent_id, rawUrl, pushHist);
 }
 
 el("browser-url-form").addEventListener("submit", (e) => {
@@ -871,9 +1361,10 @@ el("browser-url-form").addEventListener("submit", (e) => {
 });
 
 el("browser-new-tab-btn").addEventListener("click", () => {
+  const st = getBrowserState();
   const id = `tab-${Date.now()}`;
-  browserTabs.push({ id, url: "https://example.com", title: "New Tab", history: ["https://example.com"], histIdx: 0, readerText: "", readerMeta: "" });
-  activeBrowserTabId = id;
+  st.tabs.push({ id, url: "https://example.com", title: "New Tab", history: ["https://example.com"], histIdx: 0, readerText: "", readerMeta: "" });
+  st.activeTabId = id;
   renderBrowser();
 });
 

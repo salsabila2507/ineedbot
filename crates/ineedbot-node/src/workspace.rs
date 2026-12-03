@@ -14,6 +14,19 @@ pub fn workspace_dir() -> PathBuf {
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+pub fn agent_workdir(base: &Path, agent_id: Option<&str>) -> PathBuf {
+    let Some(raw) = agent_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base.to_path_buf();
+    };
+    let safe: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let dir = base.join("workspaces").join(safe);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 pub async fn exec_shell(workdir: &Path, cmd: &str) -> (String, String, i32) {
     let mut command = if cfg!(target_os = "windows") {
         let mut c = Command::new("cmd");
@@ -212,4 +225,12 @@ pub fn read_agent_md(workdir: &Path) -> String {
 
 pub fn write_agent_md(workdir: &Path, content: &str) -> Result<(), String> {
     fs::write(workdir.join("AGENT.md"), content).map_err(|e| e.to_string())
+}
+
+pub fn read_memory_md(workdir: &Path) -> String {
+    fs::read_to_string(workdir.join("MEMORY.md")).unwrap_or_default()
+}
+
+pub fn write_memory_md(workdir: &Path, content: &str) -> Result<(), String> {
+    fs::write(workdir.join("MEMORY.md"), content).map_err(|e| e.to_string())
 }

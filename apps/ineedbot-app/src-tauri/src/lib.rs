@@ -2,7 +2,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use ineedbot_core::{
     AgentEvent, AgentMode, AgentProfile, AttachmentPayload, AvatarConfig, ByokConfig,
-    ClientEnvelope, CloudProfile, ProviderKind, ScheduleJob, WorkflowDef,
+    ChatMessage, ClientEnvelope, CloudProfile, PermissionMode, ProviderKind, ScheduleJob,
+    VaultEntry, WorkflowDef,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -46,24 +47,10 @@ impl Default for AppSettings {
                     name: "ineedbot".to_string(),
                     role: "General & Coding Assistant".to_string(),
                     avatar: AvatarConfig::default(),
-                    agent_md: "Kamu adalah ineedbot, AI agent yang ringkas, akurat, dan siap membantu di Lokal maupun Cloud.".to_string(),
+                    agent_md: "Kamu adalah ineedbot, AI agent yang ringkas, akurat, inisiatif, dan siap membantu di Lokal maupun Cloud.".to_string(),
                     model_override: None,
                     enabled_skills: vec![],
-                },
-                AgentProfile {
-                    id: "agent-coder".to_string(),
-                    name: "Hood Coder".to_string(),
-                    role: "Senior Rust & Fullstack Engineer".to_string(),
-                    avatar: AvatarConfig {
-                        name: "Hood Coder".to_string(),
-                        kind: "preset".to_string(),
-                        preset_path: "./avatars/hood-3.png".to_string(),
-                        accent_color: "#10B981".to_string(),
-                        image_data_url: None,
-                    },
-                    agent_md: "Fokus pada arsitektur bersih, kode aman, dan verifikasi test sebelum melapor selesai.".to_string(),
-                    model_override: None,
-                    enabled_skills: vec![],
+                    permission_mode: PermissionMode::Ask,
                 },
             ],
             active_agent_id: "agent-default".to_string(),
@@ -169,8 +156,13 @@ async fn ws_roundtrip(endpoint: &str, token: &str, envelope: ClientEnvelope) -> 
 }
 
 #[tauri::command]
-async fn exec_cloud_terminal(endpoint: String, token: String, cmd: String) -> Result<AgentEvent, String> {
-    ws_roundtrip(&endpoint, &token, ClientEnvelope::TermExec { cmd }).await
+async fn exec_cloud_terminal(
+    endpoint: String,
+    token: String,
+    cmd: String,
+    agent_id: Option<String>,
+) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::TermExec { cmd, agent_id }).await
 }
 
 #[tauri::command]
@@ -179,26 +171,117 @@ async fn list_cloud_ports(endpoint: String, token: String) -> Result<AgentEvent,
 }
 
 #[tauri::command]
-async fn list_cloud_files(endpoint: String, token: String, subpath: String) -> Result<AgentEvent, String> {
-    ws_roundtrip(&endpoint, &token, ClientEnvelope::ListFiles { subpath }).await
+async fn list_cloud_files(
+    endpoint: String,
+    token: String,
+    subpath: String,
+    agent_id: Option<String>,
+) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::ListFiles { subpath, agent_id }).await
 }
 
 #[tauri::command]
-async fn read_cloud_file(endpoint: String, token: String, path: String) -> Result<AgentEvent, String> {
-    ws_roundtrip(&endpoint, &token, ClientEnvelope::ReadFile { path }).await
+async fn read_cloud_file(
+    endpoint: String,
+    token: String,
+    path: String,
+    agent_id: Option<String>,
+) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::ReadFile { path, agent_id }).await
 }
 
 #[tauri::command]
 async fn sync_cloud_agent_md(
     endpoint: String,
     token: String,
+    agent_id: Option<String>,
     write_content: Option<String>,
 ) -> Result<AgentEvent, String> {
     let env = match write_content {
-        Some(content) => ClientEnvelope::WriteAgentMd { content },
-        None => ClientEnvelope::ReadAgentMd,
+        Some(content) => ClientEnvelope::WriteAgentMd { content, agent_id },
+        None => ClientEnvelope::ReadAgentMd { agent_id },
     };
     ws_roundtrip(&endpoint, &token, env).await
+}
+
+#[tauri::command]
+async fn sync_cloud_memory(
+    endpoint: String,
+    token: String,
+    agent_id: Option<String>,
+    write_content: Option<String>,
+) -> Result<AgentEvent, String> {
+    let env = match write_content {
+        Some(content) => ClientEnvelope::WriteMemory { content, agent_id },
+        None => ClientEnvelope::ReadMemory { agent_id },
+    };
+    ws_roundtrip(&endpoint, &token, env).await
+}
+
+#[tauri::command]
+async fn list_cloud_vault(
+    endpoint: String,
+    token: String,
+    agent_id: Option<String>,
+) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::ListVault { agent_id }).await
+}
+
+#[tauri::command]
+async fn save_cloud_vault(endpoint: String, token: String, entry: VaultEntry) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::SaveVault { entry }).await
+}
+
+#[tauri::command]
+async fn delete_cloud_vault(endpoint: String, token: String, id: String) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::DeleteVault { id }).await
+}
+
+#[tauri::command]
+async fn fetch_provider_models(byok: ByokConfig) -> Result<Vec<String>, String> {
+    let api_key = byok.api_key.trim();
+    if api_key.is_empty() {
+        return Err("API Key kosong. Isi API Key terlebih dahulu.".to_string());
+    }
+    let base = byok
+        .base_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| byok.provider.default_base_url())
+        .trim_end_matches('/');
+    let url = format!("{base}/models");
+    let client = Client::new();
+    let mut req = client.get(&url);
+    if byok.provider == ProviderKind::Anthropic {
+        req = req.header("x-api-key", api_key).header("anthropic-version", "2023-06-01");
+    } else {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Gagal fetch models: {e}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("HTTP {st}: {}", body.chars().take(180).collect::<String>()));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Format respons models tidak valid: {e}"))?;
+    let mut models: Vec<String> = val["data"]
+        .as_array()
+        .or_else(|| val["models"].as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item["id"].as_str().or_else(|| item["name"].as_str()).map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models.dedup();
+    Ok(models)
 }
 
 #[tauri::command]
@@ -281,10 +364,19 @@ async fn send_prompt(
     session_id: String,
     prompt: String,
     attachments: Vec<AttachmentPayload>,
+    history: Vec<ChatMessage>,
+    memory: String,
+    vault_hints: Vec<String>,
+    approved: bool,
     settings: AppSettings,
 ) -> Result<(), String> {
     let agent = active_agent(&settings).cloned();
+    let agent_id = agent.as_ref().map(|a| a.id.clone());
     let agent_md = agent.as_ref().map(|a| a.agent_md.clone()).unwrap_or_default();
+    let permission_mode = agent
+        .as_ref()
+        .map(|a| a.permission_mode.clone())
+        .unwrap_or_default();
     let mut byok = settings.byok.clone();
     if let Some(ov) = agent.as_ref().and_then(|a| a.model_override.as_ref()) {
         if !ov.trim().is_empty() {
@@ -297,10 +389,36 @@ async fn send_prompt(
             let cloud = active_cloud(&settings)
                 .ok_or_else(|| "Belum ada profil Cloud yang dipilih".to_string())?
                 .clone();
-            run_cloud_task(app, session_id, prompt, attachments, agent_md, byok, cloud).await
+            run_cloud_task(
+                app,
+                session_id,
+                agent_id,
+                prompt,
+                attachments,
+                agent_md,
+                memory,
+                history,
+                vault_hints,
+                permission_mode,
+                approved,
+                byok,
+                cloud,
+            )
+            .await
         }
         AgentMode::Lokal => {
-            run_local_byok(app, session_id, prompt, attachments, agent_md, byok).await
+            run_local_byok(
+                app,
+                session_id,
+                prompt,
+                attachments,
+                agent_md,
+                memory,
+                history,
+                vault_hints,
+                byok,
+            )
+            .await
         }
     }
 }
@@ -308,9 +426,15 @@ async fn send_prompt(
 async fn run_cloud_task(
     app: AppHandle,
     session_id: String,
+    agent_id: Option<String>,
     prompt: String,
     attachments: Vec<AttachmentPayload>,
     agent_md: String,
+    memory: String,
+    history: Vec<ChatMessage>,
+    vault_hints: Vec<String>,
+    permission_mode: PermissionMode,
+    approved: bool,
     byok: ByokConfig,
     cloud: CloudProfile,
 ) -> Result<(), String> {
@@ -321,9 +445,15 @@ async fn run_cloud_task(
 
     let req = ClientEnvelope::RunTask {
         session_id: session_id.clone(),
+        agent_id,
         prompt,
         byok,
         agent_md,
+        memory,
+        history,
+        vault_hints,
+        permission_mode,
+        approved,
         attachments,
     };
     let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
@@ -384,6 +514,9 @@ async fn run_local_byok(
     prompt: String,
     attachments: Vec<AttachmentPayload>,
     agent_md: String,
+    memory: String,
+    history: Vec<ChatMessage>,
+    vault_hints: Vec<String>,
     byok: ByokConfig,
 ) -> Result<(), String> {
     let api_key = byok.api_key.trim().to_string();
@@ -432,11 +565,20 @@ async fn run_local_byok(
         byok.model.clone()
     };
 
-    let sys_prompt = if agent_md.trim().is_empty() {
+    let mut sys_prompt = if agent_md.trim().is_empty() {
         "You are ineedbot, a helpful AI agent.".to_string()
     } else {
         agent_md
     };
+    sys_prompt.push_str("\n\n[Kemampuan Aplikasi]\n- Aplikasi ini punya tab Browser in-app; jika user minta buka situs/URL, sertakan `[OPEN_BROWSER:https://...]`.\n- Jika ada info penting untuk diingat lintas sesi, sertakan `[MEMORY_ADD:ringkasan]`.\n- Pahami bahasa santai Indonesia dan manfaatkan konteks percakapan sesi ini.");
+    if !memory.trim().is_empty() {
+        sys_prompt.push_str("\n\n[Agent Memory]\n");
+        sys_prompt.push_str(memory.trim());
+    }
+    if !vault_hints.is_empty() {
+        sys_prompt.push_str("\n\n[Vault Keys Available]\n");
+        sys_prompt.push_str(&vault_hints.join("\n"));
+    }
 
     let client = Client::new();
     let base = byok
@@ -446,7 +588,21 @@ async fn run_local_byok(
         .unwrap_or_else(|| byok.provider.default_base_url())
         .trim_end_matches('/');
 
+    let mut api_msgs: Vec<Value> = history
+        .iter()
+        .rev()
+        .take(16)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| {
+            let role = if m.role == "assistant" { "assistant" } else { "user" };
+            json!({ "role": role, "content": m.content })
+        })
+        .collect();
+
     let resp = if byok.provider == ProviderKind::Anthropic {
+        api_msgs.push(json!({ "role": "user", "content": text_prompt }));
         client
             .post(format!("{base}/messages"))
             .header("x-api-key", &api_key)
@@ -456,7 +612,7 @@ async fn run_local_byok(
                 "max_tokens": 4096,
                 "system": sys_prompt,
                 "stream": true,
-                "messages": [{ "role": "user", "content": text_prompt }]
+                "messages": api_msgs
             }))
             .send()
             .await
@@ -470,16 +626,16 @@ async fn run_local_byok(
             }
             json!(parts)
         };
+        let mut openai_msgs = vec![json!({ "role": "system", "content": sys_prompt })];
+        openai_msgs.extend(api_msgs);
+        openai_msgs.push(json!({ "role": "user", "content": user_content }));
         client
             .post(format!("{base}/chat/completions"))
             .bearer_auth(&api_key)
             .json(&json!({
                 "model": model,
                 "stream": true,
-                "messages": [
-                    { "role": "system", "content": sys_prompt },
-                    { "role": "user", "content": user_content }
-                ]
+                "messages": openai_msgs
             }))
             .send()
             .await
@@ -565,6 +721,11 @@ pub fn run() {
             list_cloud_files,
             read_cloud_file,
             sync_cloud_agent_md,
+            sync_cloud_memory,
+            list_cloud_vault,
+            save_cloud_vault,
+            delete_cloud_vault,
+            fetch_provider_models,
             list_cloud_schedules,
             save_cloud_schedule,
             delete_cloud_schedule,

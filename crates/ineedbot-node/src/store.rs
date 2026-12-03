@@ -1,4 +1,4 @@
-use ineedbot_core::{ScheduleJob, SkillItem, WorkflowDef};
+use ineedbot_core::{ScheduleJob, SkillItem, VaultEntry, WorkflowDef};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -98,4 +98,21 @@ pub fn builtin_skills() -> Vec<SkillItem> {
             instructions: "Jawab singkat, padat, dan hanya laporkan fakta yang benar-benar terverifikasi.".to_string(),
         },
     ]
+}
+
+pub fn load_vault(workdir: &Path) -> Vec<VaultEntry> {
+    let p = state_dir(workdir).join("vault.json");
+    if let Ok(raw) = fs::read_to_string(p) {
+        if let Ok(list) = serde_json::from_str::<Vec<VaultEntry>>(&raw) {
+            return list;
+        }
+    }
+    vec![]
+}
+
+pub fn save_vault(workdir: &Path, entries: &[VaultEntry]) {
+    let p = state_dir(workdir).join("vault.json");
+    if let Ok(raw) = serde_json::to_string_pretty(entries) {
+        let _ = fs::write(p, raw);
+    }
 }
