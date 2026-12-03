@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use ineedbot_core::{
     AgentEvent, AgentMode, AgentProfile, AttachmentPayload, AvatarConfig, ByokConfig,
     ChatMessage, ClientEnvelope, CloudProfile, PermissionMode, ProviderKind, ScheduleJob,
-    VaultEntry, WorkflowDef,
+    VaultEntry, WorkflowDef, WorkspaceEntry,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -96,23 +96,100 @@ fn to_ws_url(endpoint: &str, token: &str) -> String {
     format!("{ws_base}/ws?token={}", token.trim())
 }
 
+fn local_agent_dir(app: &AppHandle, agent_id: &str) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Gagal membaca app_data_dir: {e}"))?;
+    let safe: String = agent_id
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let dir = base.join("workspaces").join(if safe.is_empty() { "agent-default" } else { &safe });
+    fs::create_dir_all(&dir).map_err(|e| format!("Gagal membuat workspace lokal: {e}"))?;
+    Ok(dir)
+}
+
+fn ensure_local_agent_workspace(app: &AppHandle, agent: &AgentProfile) {
+    if let Ok(dir) = local_agent_dir(app, &agent.id) {
+        let md_path = dir.join("AGENT.md");
+        if !md_path.exists() {
+            let _ = fs::write(&md_path, &agent.agent_md);
+        }
+        let mem_path = dir.join("MEMORY.md");
+        if !mem_path.exists() {
+            let _ = fs::write(&mem_path, "");
+        }
+    }
+}
+
 #[tauri::command]
 fn load_settings(app: AppHandle) -> Result<AppSettings, String> {
     let path = settings_path(&app)?;
-    if !path.exists() {
-        return Ok(AppSettings::default());
+    let cfg = if !path.exists() {
+        AppSettings::default()
+    } else {
+        let raw = fs::read_to_string(&path).map_err(|e| format!("Gagal membaca settings: {e}"))?;
+        serde_json::from_str(&raw).unwrap_or_default()
+    };
+    for ag in &cfg.agents {
+        ensure_local_agent_workspace(&app, ag);
     }
-    let raw = fs::read_to_string(&path).map_err(|e| format!("Gagal membaca settings: {e}"))?;
-    Ok(serde_json::from_str(&raw).unwrap_or_default())
+    Ok(cfg)
 }
 
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: AppSettings) -> Result<(), String> {
     let path = settings_path(&app)?;
+    for ag in &settings.agents {
+        ensure_local_agent_workspace(&app, ag);
+    }
     let raw = serde_json::to_string_pretty(&settings)
         .map_err(|e| format!("Gagal serialisasi settings: {e}"))?;
     fs::write(&path, raw).map_err(|e| format!("Gagal menyimpan settings: {e}"))?;
     Ok(())
+}
+
+#[tauri::command]
+fn list_local_files(app: AppHandle, agent_id: String, subpath: String) -> Result<Vec<WorkspaceEntry>, String> {
+    let root = local_agent_dir(&app, &agent_id)?;
+    let mut target = root.clone();
+    for seg in subpath.split(['/', '\\']).filter(|s| !s.is_empty() && *s != "." && *s != "..") {
+        target.push(seg);
+    }
+    let mut out = Vec::new();
+    let rd = fs::read_dir(&target).map_err(|e| format!("Gagal membaca folder: {e}"))?;
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        let meta = ent.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.map(|m| m.len()).unwrap_or(0);
+        let rel = if subpath.trim().is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", subpath.trim_end_matches('/'), name)
+        };
+        out.push(WorkspaceEntry { name, path: rel, is_dir, size });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+#[tauri::command]
+fn read_local_file(app: AppHandle, agent_id: String, path: String) -> Result<String, String> {
+    let root = local_agent_dir(&app, &agent_id)?;
+    let mut target = root;
+    for seg in path.split(['/', '\\']).filter(|s| !s.is_empty() && *s != "." && *s != "..") {
+        target.push(seg);
+    }
+    fs::read_to_string(&target).map_err(|e| format!("Gagal membaca file: {e}"))
+}
+
+#[tauri::command]
+fn save_local_memory(app: AppHandle, agent_id: String, content: String) -> Result<(), String> {
+    let root = local_agent_dir(&app, &agent_id)?;
+    fs::write(root.join("MEMORY.md"), content).map_err(|e| format!("Gagal menyimpan memory: {e}"))
 }
 
 #[tauri::command]
@@ -715,6 +792,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_settings,
+            list_local_files,
+            read_local_file,
+            save_local_memory,
             check_cloud_health,
             exec_cloud_terminal,
             list_cloud_ports,

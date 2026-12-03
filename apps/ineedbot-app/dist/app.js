@@ -836,11 +836,40 @@ async function loadFiles(subpath) {
   currentSubpath = subpath || "";
   el("files-path-label").textContent = `/${currentSubpath}`;
   el("file-viewer").classList.add("hidden");
+  const list = el("files-list");
+  if (!invoke) return;
+
+  if (settings.mode === "lokal") {
+    try {
+      const entries = await invoke("list_local_files", { agentId: settings.active_agent_id, subpath: currentSubpath });
+      list.innerHTML = entries.length ? "" : `<div class="muted">Workspace lokal kosong.</div>`;
+      entries.forEach((ent) => {
+        const card = document.createElement("div");
+        card.className = "item-card";
+        card.innerHTML = `<div><strong>${ent.is_dir ? "[DIR] " : ""}${ent.name}</strong><div class="muted">${ent.size} bytes (Lokal)</div></div>`;
+        card.addEventListener("click", async () => {
+          if (ent.is_dir) loadFiles(ent.path);
+          else {
+            const content = await invoke("read_local_file", { agentId: settings.active_agent_id, path: ent.path });
+            el("file-viewer").textContent = content || "";
+            el("file-viewer").classList.remove("hidden");
+          }
+        });
+        list.appendChild(card);
+      });
+    } catch (err) {
+      list.innerHTML = `<div class="muted">${err}</div>`;
+    }
+    return;
+  }
+
   const cloud = getActiveCloud();
-  if (!invoke || !cloud) return;
+  if (!cloud?.endpoint || !cloud?.token) {
+    list.innerHTML = `<div class="muted">Cloud VPS belum dikonfigurasi.</div>`;
+    return;
+  }
   try {
     const res = await invoke("list_cloud_files", { endpoint: cloud.endpoint, token: cloud.token, subpath: currentSubpath, agentId: settings.active_agent_id });
-    const list = el("files-list");
     list.innerHTML = "";
     (res.entries || []).forEach((ent) => {
       const card = document.createElement("div");
@@ -857,7 +886,9 @@ async function loadFiles(subpath) {
       });
       list.appendChild(card);
     });
-  } catch {}
+  } catch (err) {
+    list.innerHTML = `<div class="muted">${err}</div>`;
+  }
 }
 el("files-refresh-btn").addEventListener("click", () => loadFiles(currentSubpath));
 el("files-up-btn").addEventListener("click", () => {
@@ -979,6 +1010,10 @@ el("new-agent-btn").addEventListener("click", async () => {
   });
   settings.active_agent_id = id;
   await persistSettings();
+  const cloud = getActiveCloud();
+  if (settings.mode === "cloud" && invoke && cloud?.endpoint && cloud?.token) {
+    invoke("sync_cloud_agent_md", { endpoint: cloud.endpoint, token: cloud.token, agentId: id, writeContent: "Kamu adalah AI agent yang ringkas, akurat, dan inisiatif." }).catch(() => {});
+  }
   applySettingsToUI();
   showToast(`Agent ${idx} dibuat (workspace: workspaces/${id}/)`);
 });
@@ -1044,10 +1079,13 @@ el("sync-agent-md-btn").addEventListener("click", async () => {
   }
 });
 
-el("save-memory-btn").addEventListener("click", () => {
+el("save-memory-btn").addEventListener("click", async () => {
   const cur = getActiveAgent();
   memoryByAgent[cur.id] = el("ag-memory").value;
   saveMemoryStore();
+  if (invoke) {
+    invoke("save_local_memory", { agentId: cur.id, content: el("ag-memory").value }).catch(() => {});
+  }
   showToast(`Memory ${cur.name} tersimpan ✓`);
 });
 
