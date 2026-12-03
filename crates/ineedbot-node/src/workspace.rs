@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use ineedbot_core::{AttachmentPayload, PortInfo};
+use ineedbot_core::{AttachmentPayload, PortInfo, WorkspaceEntry};
 use std::{
     fs,
     io::Cursor,
@@ -8,14 +8,12 @@ use std::{
 };
 use tokio::process::Command;
 
-/// Resolves the Cloud workspace directory (`INEEDBOT_WORKDIR` or current working directory).
 pub fn workspace_dir() -> PathBuf {
     std::env::var("INEEDBOT_WORKDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-/// Runs a shell command inside `workdir` and captures stdout, stderr, and exit code.
 pub async fn exec_shell(workdir: &Path, cmd: &str) -> (String, String, i32) {
     let mut command = if cfg!(target_os = "windows") {
         let mut c = Command::new("cmd");
@@ -43,7 +41,6 @@ pub async fn exec_shell(workdir: &Path, cmd: &str) -> (String, String, i32) {
     }
 }
 
-/// Lists listening TCP ports on Linux (for Cloud Port Serve / Preview).
 pub async fn list_listening_ports() -> Vec<PortInfo> {
     if cfg!(target_os = "windows") {
         return vec![];
@@ -81,8 +78,56 @@ pub async fn list_listening_ports() -> Vec<PortInfo> {
     ports
 }
 
-/// Saves uploaded attachments (images, ZIPs, text files) into `<workdir>/.ineedbot_uploads/`
-/// and safely extracts ZIP archives without path traversal. Returns human-readable paths for the prompt.
+fn resolve_safe_subpath(workdir: &Path, subpath: &str) -> Result<PathBuf, String> {
+    let rel = Path::new(subpath.trim_start_matches(['/', '\\']));
+    if rel
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err("Path di luar workspace tidak diizinkan".to_string());
+    }
+    Ok(workdir.join(rel))
+}
+
+pub fn list_workspace_files(workdir: &Path, subpath: &str) -> Vec<WorkspaceEntry> {
+    let Ok(dir) = resolve_safe_subpath(workdir, subpath) else {
+        return vec![];
+    };
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return vec![];
+    };
+    let mut entries = Vec::new();
+    for item in rd.flatten().take(200) {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name == "target" || name == "node_modules" || name == ".git" {
+            continue;
+        }
+        let meta = item.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let rel_path = if subpath.trim().is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", subpath.trim_matches('/'), name)
+        };
+        entries.push(WorkspaceEntry {
+            name,
+            path: rel_path,
+            is_dir,
+            size,
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    entries
+}
+
+pub fn read_workspace_file(workdir: &Path, rel_path: &str) -> Result<String, String> {
+    let path = resolve_safe_subpath(workdir, rel_path)?;
+    let bytes = fs::read(&path).map_err(|e| format!("Gagal membaca file: {e}"))?;
+    let limit = bytes.len().min(64 * 1024);
+    Ok(String::from_utf8_lossy(&bytes[..limit]).into_owned())
+}
+
 pub fn save_attachments(workdir: &Path, attachments: &[AttachmentPayload]) -> Vec<String> {
     if attachments.is_empty() {
         return vec![];

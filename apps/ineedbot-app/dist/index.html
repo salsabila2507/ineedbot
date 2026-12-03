@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="id">
+<html lang="id" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
@@ -8,175 +8,231 @@
   </head>
   <body>
     <div id="app">
-      <!-- Top Bar -->
-      <header class="topbar">
-        <div class="brand" id="open-agent-tab" title="Ganti Agent">
-          <div id="header-avatar" class="avatar-badge"></div>
-          <div>
-            <div id="bot-name" class="bot-title">ineedbot</div>
-            <div id="status-line" class="status-sub">Lokal · gemini</div>
-          </div>
-        </div>
-        <div class="topbar-actions">
-          <button id="mode-toggle" class="pill-btn" title="Ganti mode Lokal / Cloud">
-            <span id="mode-icon" class="inline-svg"></span>
+      <!-- SCREEN 1: HOME / THREADS (OpenBot-style) -->
+      <section id="view-threads" class="screen active">
+        <header class="top-actions safe-top">
+          <button id="open-drawer-btn" class="circle-btn" aria-label="Menu">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+          </button>
+          <button id="mode-toggle" class="mode-pill">
+            <span id="mode-dot" class="dot"></span>
             <span id="mode-label">Lokal</span>
           </button>
-          <button id="open-settings" class="icon-btn" aria-label="Pengaturan">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <button id="open-settings-top" class="circle-btn" aria-label="Server settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </button>
-        </div>
-      </header>
+        </header>
 
-      <!-- TAB 1: CHAT -->
-      <section id="view-chat" class="tab-view active">
-        <main id="chat-scroll" class="chat-area">
-          <div id="welcome-card" class="welcome-card">
-            <div id="hero-avatar" class="hero-avatar"></div>
-            <h2 id="hero-title">Halo, saya ineedbot</h2>
-            <p id="hero-role" class="muted">General &amp; Coding Assistant</p>
-            <div class="quick-chips">
-              <button class="chip" data-prompt="Buatkan struktur proyek Rust yang bersih dan modular.">Arsitektur Rust</button>
-              <button class="chip" data-prompt="Analisa file atau gambar yang saya lampirkan.">Analisa Lampiran</button>
-              <button class="chip" data-prompt="Cek status workspace di Cloud dan jalankan test.">Cek Cloud Workspace</button>
+        <div class="section-label">Agents &amp; Threads</div>
+        <div id="threads-list" class="threads-list"></div>
+
+        <footer class="floating-bottom safe-bottom">
+          <form id="thread-search-form" class="search-pill">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="thread-search-input" type="text" placeholder="Search or type @ to start a thread" autocomplete="off" />
+          </form>
+        </footer>
+      </section>
+
+      <!-- SCREEN 2: CHAT THREAD (OpenBot-style floating pill header + Thought steps) -->
+      <section id="view-chat" class="screen">
+        <header class="chat-header safe-top">
+          <button id="chat-back-btn" class="circle-btn" aria-label="Kembali">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <div id="chat-agent-pill" class="agent-pill">
+            <div id="chat-avatar" class="avatar-sm"></div>
+            <div>
+              <div id="chat-agent-name" class="agent-pill-title">ineedbot</div>
+              <div id="chat-agent-sub" class="agent-pill-sub">Main chat · Lokal</div>
             </div>
+          </div>
+          <button id="chat-tools-btn" class="circle-btn" aria-label="Control computer">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          </button>
+        </header>
+
+        <main id="chat-scroll" class="chat-scroll">
+          <div id="chat-empty" class="chat-empty">
+            <div id="hero-avatar" class="hero-avatar"></div>
+            <h2 id="hero-title">ineedbot</h2>
+            <p id="hero-role" class="muted">General &amp; Coding Assistant</p>
           </div>
           <div id="messages" class="messages"></div>
         </main>
 
-        <footer class="composer-wrap">
-          <div id="tool-bar" class="tool-bar hidden"></div>
+        <footer class="floating-bottom safe-bottom">
           <div id="attach-strip" class="attach-strip hidden"></div>
-          <form id="chat-form" class="composer">
-            <label class="icon-btn attach-label" title="Lampirkan Image / ZIP / File">
+          <form id="chat-form" class="composer-pill">
+            <label class="icon-btn" title="Lampirkan Image / ZIP / File">
               <input id="file-input" type="file" multiple accept="image/*,.zip,.txt,.md,.json,.rs,.js,.ts,.py,.html,.css" hidden />
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </label>
-            <textarea id="prompt-input" rows="1" placeholder="Ketik pesan atau kirim image/ZIP..."></textarea>
-            <button id="send-btn" type="submit" class="send-btn" aria-label="Kirim">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+            <textarea id="prompt-input" rows="1" placeholder="Ask ineedbot"></textarea>
+            <button id="mic-btn" type="button" class="icon-btn" title="Voice Input">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
+            </button>
+            <button id="send-btn" type="submit" class="send-circle" aria-label="Kirim">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
             </button>
           </form>
         </footer>
       </section>
 
-      <!-- TAB 2: TERMINAL -->
-      <section id="view-terminal" class="tab-view">
-        <div class="panel-pad">
-          <div class="panel-head">
-            <div>
-              <h3>Cloud Terminal</h3>
-              <p id="term-cloud-label" class="muted">Terhubung ke Cloud aktif</p>
-            </div>
-            <button id="term-clear-btn" class="secondary-btn">Clear</button>
-          </div>
-          <div class="quick-chips left">
+      <!-- SCREEN 3: CONTROL COMPUTER (Terminal, Ports, Files) -->
+      <section id="view-control" class="screen">
+        <header class="sub-header safe-top">
+          <button class="circle-btn back-home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <h3>Control computer</h3>
+          <div style="width:40px"></div>
+        </header>
+        <div class="seg-tabs">
+          <button class="seg-btn active" data-sub="terminal">Terminal</button>
+          <button class="seg-btn" data-sub="ports">Ports</button>
+          <button class="seg-btn" data-sub="files">Files</button>
+        </div>
+
+        <div id="sub-terminal" class="sub-panel active safe-bottom">
+          <div class="quick-row">
             <button class="chip term-quick" data-cmd="ls -la">ls -la</button>
             <button class="chip term-quick" data-cmd="ineed --version">ineed --version</button>
-            <button class="chip term-quick" data-cmd="git status">git status</button>
-            <button class="chip term-quick" data-cmd="ps aux | head -n 15">ps aux</button>
+            <button class="chip term-quick" data-cmd="git status -s">git status</button>
+            <button id="term-clear-btn" class="chip">Clear</button>
           </div>
-          <pre id="term-output" class="term-output">$ Siap menjalankan command di Cloud aktif...</pre>
-          <form id="term-form" class="composer term-composer">
-            <span class="term-prompt">$</span>
-            <input id="term-input" type="text" placeholder="Ketik command shell (mis. ls -la, cargo test)..." autocomplete="off" />
-            <button type="submit" class="send-btn">Run</button>
+          <pre id="term-output" class="term-output">$ Siap menjalankan command di Cloud VPS...</pre>
+          <form id="term-form" class="composer-pill">
+            <input id="term-input" type="text" placeholder="Ketik command shell..." autocomplete="off" />
+            <button type="submit" class="send-circle">Run</button>
           </form>
         </div>
-      </section>
 
-      <!-- TAB 3: PORTS / SERVE PREVIEW -->
-      <section id="view-ports" class="tab-view">
-        <div class="panel-pad">
-          <div class="panel-head">
-            <div>
-              <h3>Cloud Port Serve</h3>
-              <p class="muted">Deteksi port aktif di VPS &amp; buka preview langsung</p>
-            </div>
+        <div id="sub-ports" class="sub-panel safe-bottom">
+          <div class="row-between">
+            <span class="muted">Port aktif di Cloud VPS</span>
             <button id="refresh-ports-btn" class="secondary-btn">Scan Ports</button>
           </div>
           <div id="ports-list" class="card-list"></div>
           <div id="port-preview-wrap" class="preview-wrap hidden">
-            <div class="preview-bar">
+            <div class="row-between">
               <span id="preview-title" class="muted">Preview</span>
               <button id="close-preview-btn" class="secondary-btn">Tutup</button>
             </div>
             <iframe id="port-preview-frame" class="preview-frame"></iframe>
           </div>
         </div>
+
+        <div id="sub-files" class="sub-panel safe-bottom">
+          <div class="row-between">
+            <span id="files-path-label" class="muted">/</span>
+            <div class="row-actions">
+              <button id="files-up-btn" class="secondary-btn">Up</button>
+              <button id="files-refresh-btn" class="secondary-btn">Refresh</button>
+            </div>
+          </div>
+          <div id="files-list" class="card-list"></div>
+          <pre id="file-viewer" class="term-output hidden"></pre>
+        </div>
       </section>
 
-      <!-- TAB 4: AGENTS & AGENT.MD -->
-      <section id="view-agents" class="tab-view">
-        <div class="panel-pad">
-          <div class="panel-head">
-            <div>
-              <h3>Multi-Agent &amp; AGENT.md</h3>
-              <p class="muted">Pilih karakter InNeedHood &amp; atur instruksi</p>
-            </div>
-            <button id="new-agent-btn" class="secondary-btn">+ Agent</button>
+      <!-- SCREEN 4: SCHEDULE -->
+      <section id="view-schedule" class="screen">
+        <header class="sub-header safe-top">
+          <button class="circle-btn back-home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <h3>Schedule</h3>
+          <button id="refresh-sched-btn" class="secondary-btn">Sync</button>
+        </header>
+        <div class="scroll-pad safe-bottom">
+          <div id="schedule-list" class="card-list"></div>
+          <div class="card-box">
+            <h4>Tambah Jadwal Baru</h4>
+            <label>Nama Tugas <input id="sched-name" type="text" placeholder="Cek log server" /></label>
+            <label>Interval (menit) <input id="sched-interval" type="number" value="60" /></label>
+            <label>Prompt <textarea id="sched-prompt" rows="2" placeholder="Perintah untuk agent..."></textarea></label>
+            <button id="save-sched-btn" class="primary-btn">Simpan Jadwal</button>
           </div>
+        </div>
+      </section>
 
+      <!-- SCREEN 5: WORKFLOWS -->
+      <section id="view-workflows" class="screen">
+        <header class="sub-header safe-top">
+          <button class="circle-btn back-home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <h3>Workflows</h3>
+          <button id="refresh-wf-btn" class="secondary-btn">Sync</button>
+        </header>
+        <div class="scroll-pad safe-bottom">
+          <div id="workflows-list" class="card-list"></div>
+        </div>
+      </section>
+
+      <!-- SCREEN 6: MARKETPLACE (SKILLS) -->
+      <section id="view-marketplace" class="screen">
+        <header class="sub-header safe-top">
+          <button class="circle-btn back-home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <h3>Marketplace</h3>
+          <button id="refresh-skills-btn" class="secondary-btn">Load</button>
+        </header>
+        <div class="scroll-pad safe-bottom">
+          <div id="skills-list" class="card-list"></div>
+        </div>
+      </section>
+
+      <!-- SCREEN 7: AGENTS & AGENT.MD -->
+      <section id="view-agents" class="screen">
+        <header class="sub-header safe-top">
+          <button class="circle-btn back-home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <h3>Agents &amp; AGENT.md</h3>
+          <button id="new-agent-btn" class="secondary-btn">+ Agent</button>
+        </header>
+        <div class="scroll-pad safe-bottom">
           <div id="agents-list" class="agent-grid"></div>
-
-          <div class="section">
+          <div class="card-box">
             <h4>Edit Agent Aktif</h4>
-            <label>Nama Agent
-              <input id="ag-name" type="text" />
-            </label>
-            <label>Role / Peran
-              <input id="ag-role" type="text" />
-            </label>
-            <label>Warna Aksen
-              <input id="ag-color" type="color" />
-            </label>
+            <label>Nama <input id="ag-name" type="text" /></label>
+            <label>Role <input id="ag-role" type="text" /></label>
+            <label>Warna Aksen <input id="ag-color" type="color" /></label>
             <label>Pilih Avatar InNeedHood</label>
             <div id="avatar-gallery" class="avatar-gallery"></div>
-            <label>Atau Upload Avatar Sendiri
-              <input id="ag-avatar-file" type="file" accept="image/*" />
-            </label>
-            <label>AGENT.md (Instruksi Khusus Agent)
-              <textarea id="ag-md" rows="5" placeholder="# Instruksi agent..."></textarea>
-            </label>
+            <label>Atau Upload Avatar <input id="ag-avatar-file" type="file" accept="image/*" /></label>
+            <label>AGENT.md <textarea id="ag-md" rows="4"></textarea></label>
             <div class="row-actions">
-              <button id="save-agent-btn" type="button" class="primary-btn">Simpan Agent</button>
-              <button id="sync-agent-md-btn" type="button" class="secondary-btn">Sync ke Cloud</button>
+              <button id="save-agent-btn" class="primary-btn">Simpan Agent</button>
+              <button id="sync-agent-md-btn" class="secondary-btn">Sync Cloud</button>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Bottom Navigation -->
-      <nav class="bottom-nav">
-        <button class="nav-btn active" data-tab="chat">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-          <span>Chat</span>
-        </button>
-        <button class="nav-btn" data-tab="terminal">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          <span>Terminal</span>
-        </button>
-        <button class="nav-btn" data-tab="ports">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-          <span>Ports</span>
-        </button>
-        <button class="nav-btn" data-tab="agents">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-          <span>Agents</span>
-        </button>
-      </nav>
-
-      <!-- Settings Modal (BYOK & Multi-Cloud) -->
-      <div id="settings-modal" class="modal hidden">
-        <div class="modal-sheet">
-          <div class="modal-header">
-            <h3>Pengaturan Lokal &amp; Multi-Cloud</h3>
-            <button id="close-settings" class="icon-btn">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-            </button>
+      <!-- SCREEN 8: SERVER SETTINGS (OpenBot-style) -->
+      <section id="view-settings" class="screen">
+        <header class="sub-header safe-top">
+          <button class="circle-btn back-home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <h3>Server settings</h3>
+          <div style="width:40px"></div>
+        </header>
+        <div class="scroll-pad safe-bottom">
+          <div class="card-box">
+            <h4>Tema Tampilan</h4>
+            <label>Theme
+              <select id="cfg-theme">
+                <option value="light">Light (OpenBot)</option>
+                <option value="dark">Dark</option>
+              </select>
+            </label>
           </div>
-
-          <div class="section">
+          <div class="card-box">
             <h4>API Key (BYOK)</h4>
             <label>Provider
               <select id="cfg-provider">
@@ -187,40 +243,68 @@
                 <option value="custom_open_ai">Custom OpenAI-Compatible</option>
               </select>
             </label>
-            <label>API Key
-              <input id="cfg-api-key" type="password" placeholder="Masukkan API key Anda..." />
-            </label>
-            <label>Model
-              <input id="cfg-model" type="text" placeholder="gemini-2.5-flash" />
-            </label>
-            <label>Base URL (opsional)
-              <input id="cfg-base-url" type="text" placeholder="Kosongkan untuk default provider" />
-            </label>
+            <label>API Key <input id="cfg-api-key" type="password" placeholder="sk-..." /></label>
+            <label>Model <input id="cfg-model" type="text" placeholder="gemini-2.5-flash" /></label>
+            <label>Base URL <input id="cfg-base-url" type="text" placeholder="https://..." /></label>
           </div>
-
-          <div class="section">
-            <div class="panel-head">
-              <h4>Multi-Cloud (VPS Profiles)</h4>
-              <button id="add-cloud-btn" type="button" class="secondary-btn">+ Tambah Cloud</button>
-            </div>
-            <div id="cloud-list" class="card-list"></div>
-            <label>Label Cloud Terpilih
-              <input id="cfg-cloud-label" type="text" placeholder="Tencent Cloud / InstaBox VM" />
-            </label>
-            <label>Endpoint Cloud
-              <input id="cfg-cloud-url" type="text" placeholder="https://..." />
-            </label>
-            <label>Token Cloud
-              <input id="cfg-cloud-token" type="password" placeholder="inb_..." />
-            </label>
+          <div class="card-box">
+            <h4>Cloud VPS (1 Server)</h4>
+            <label>Label <input id="cfg-cloud-label" type="text" placeholder="Cloud VPS" /></label>
+            <label>Endpoint URL <input id="cfg-cloud-url" type="text" placeholder="https://..." /></label>
+            <label>Token <input id="cfg-cloud-token" type="password" placeholder="inb_..." /></label>
             <div class="row-actions">
-              <button id="test-cloud-btn" type="button" class="secondary-btn">Test Koneksi Cloud</button>
+              <button id="test-cloud-btn" type="button" class="secondary-btn">Test Koneksi</button>
               <span id="cloud-test-result" class="muted"></span>
             </div>
           </div>
-
           <button id="save-settings-btn" type="button" class="primary-btn">Simpan Pengaturan</button>
         </div>
+      </section>
+
+      <!-- LEFT DRAWER (OpenBot-style) -->
+      <div id="drawer-overlay" class="drawer-overlay hidden">
+        <aside class="drawer safe-top safe-bottom">
+          <div class="drawer-head">
+            <div class="drawer-server">
+              <div id="drawer-avatar" class="avatar-md"></div>
+              <div>
+                <div id="drawer-server-name" class="bot-title">ineedbot</div>
+                <div id="drawer-server-sub" class="muted">Lokal</div>
+              </div>
+            </div>
+            <button id="drawer-settings-btn" class="circle-btn" aria-label="Server settings">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            </button>
+          </div>
+
+          <div class="drawer-menu">
+            <button class="drawer-item" data-nav="threads">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+              <span>Threads</span>
+            </button>
+            <button class="drawer-item" data-nav="schedule">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+              <span>Schedule</span>
+            </button>
+            <button class="drawer-item" data-nav="workflows">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+              <span>Workflows</span>
+            </button>
+            <button class="drawer-item" data-nav="marketplace">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+              <span>Marketplace</span>
+            </button>
+            <button class="drawer-item" data-nav="control">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+              <span>Control computer</span>
+            </button>
+            <button class="drawer-item" data-nav="agents">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+              <span>Agents &amp; AGENT.md</span>
+            </button>
+          </div>
+        </aside>
+        <div id="drawer-backdrop" class="drawer-backdrop"></div>
       </div>
     </div>
     <script src="./app.js"></script>

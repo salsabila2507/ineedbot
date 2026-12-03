@@ -2,7 +2,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use ineedbot_core::{
     AgentEvent, AgentMode, AgentProfile, AttachmentPayload, AvatarConfig, ByokConfig,
-    ClientEnvelope, CloudProfile, ProviderKind,
+    ClientEnvelope, CloudProfile, ProviderKind, ScheduleJob, WorkflowDef,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ pub struct AppSettings {
     pub active_cloud_id: String,
     pub agents: Vec<AgentProfile>,
     pub active_agent_id: String,
+    #[serde(default)]
+    pub theme: String,
 }
 
 impl Default for AppSettings {
@@ -33,8 +35,8 @@ impl Default for AppSettings {
             },
             clouds: vec![CloudProfile {
                 id: "cloud-1".to_string(),
-                label: "Cloud Utama".to_string(),
-                endpoint: "http://127.0.0.1:8787".to_string(),
+                label: "Cloud VPS".to_string(),
+                endpoint: "https://8787-agrdjfc5vet3kb2vmqqvl7hb5i.instabox.tech".to_string(),
                 token: String::new(),
             }],
             active_cloud_id: "cloud-1".to_string(),
@@ -46,6 +48,7 @@ impl Default for AppSettings {
                     avatar: AvatarConfig::default(),
                     agent_md: "Kamu adalah ineedbot, AI agent yang ringkas, akurat, dan siap membantu di Lokal maupun Cloud.".to_string(),
                     model_override: None,
+                    enabled_skills: vec![],
                 },
                 AgentProfile {
                     id: "agent-coder".to_string(),
@@ -60,9 +63,11 @@ impl Default for AppSettings {
                     },
                     agent_md: "Fokus pada arsitektur bersih, kode aman, dan verifikasi test sebelum melapor selesai.".to_string(),
                     model_override: None,
+                    enabled_skills: vec![],
                 },
             ],
             active_agent_id: "agent-default".to_string(),
+            theme: "light".to_string(),
         }
     }
 }
@@ -73,7 +78,7 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
         .app_data_dir()
         .map_err(|e| format!("Gagal membaca app_data_dir: {e}"))?;
     fs::create_dir_all(&dir).map_err(|e| format!("Gagal membuat folder data: {e}"))?;
-    Ok(dir.join("settings_v2.json"))
+    Ok(dir.join("settings_v3.json"))
 }
 
 fn active_cloud(settings: &AppSettings) -> Option<&CloudProfile> {
@@ -174,6 +179,16 @@ async fn list_cloud_ports(endpoint: String, token: String) -> Result<AgentEvent,
 }
 
 #[tauri::command]
+async fn list_cloud_files(endpoint: String, token: String, subpath: String) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::ListFiles { subpath }).await
+}
+
+#[tauri::command]
+async fn read_cloud_file(endpoint: String, token: String, path: String) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::ReadFile { path }).await
+}
+
+#[tauri::command]
 async fn sync_cloud_agent_md(
     endpoint: String,
     token: String,
@@ -184,6 +199,75 @@ async fn sync_cloud_agent_md(
         None => ClientEnvelope::ReadAgentMd,
     };
     ws_roundtrip(&endpoint, &token, env).await
+}
+
+#[tauri::command]
+async fn list_cloud_schedules(endpoint: String, token: String) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::ListSchedules).await
+}
+
+#[tauri::command]
+async fn save_cloud_schedule(endpoint: String, token: String, job: ScheduleJob) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::SaveSchedule { job }).await
+}
+
+#[tauri::command]
+async fn delete_cloud_schedule(endpoint: String, token: String, id: String) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::DeleteSchedule { id }).await
+}
+
+#[tauri::command]
+async fn list_cloud_workflows(endpoint: String, token: String) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::ListWorkflows).await
+}
+
+#[tauri::command]
+async fn save_cloud_workflow(endpoint: String, token: String, workflow: WorkflowDef) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::SaveWorkflow { workflow }).await
+}
+
+#[tauri::command]
+async fn list_cloud_skills(endpoint: String, token: String) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::ListSkills).await
+}
+
+#[tauri::command]
+async fn run_cloud_workflow(
+    app: AppHandle,
+    session_id: String,
+    workflow_id: String,
+    settings: AppSettings,
+) -> Result<(), String> {
+    let cloud = active_cloud(&settings)
+        .ok_or_else(|| "Belum ada profil Cloud yang dipilih".to_string())?
+        .clone();
+    let ws_url = to_ws_url(&cloud.endpoint, &cloud.token);
+    let (mut ws, _) = connect_async(&ws_url)
+        .await
+        .map_err(|e| format!("Gagal konek ke Cloud WebSocket: {e}"))?;
+
+    let req = ClientEnvelope::RunWorkflow {
+        id: workflow_id,
+        session_id,
+        byok: settings.byok,
+    };
+    let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    ws.send(Message::Text(payload))
+        .await
+        .map_err(|e| format!("Gagal mengirim workflow: {e}"))?;
+
+    while let Some(msg) = ws.next().await {
+        let Ok(Message::Text(raw)) = msg else { continue };
+        let Ok(ev) = serde_json::from_str::<AgentEvent>(&raw) else {
+            continue;
+        };
+        let is_terminal = matches!(ev, AgentEvent::Done { .. } | AgentEvent::Error { .. });
+        let _ = app.emit("agent-event", &ev);
+        if is_terminal {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -303,7 +387,7 @@ async fn run_local_byok(
             "agent-event",
             &AgentEvent::Error {
                 session_id,
-                text: "API key BYOK kosong. Buka Settings lalu masukkan API key Anda.".to_string(),
+                text: "API key BYOK kosong. Buka Server settings lalu masukkan API key Anda.".to_string(),
             },
         );
         return Ok(());
@@ -473,7 +557,16 @@ pub fn run() {
             check_cloud_health,
             exec_cloud_terminal,
             list_cloud_ports,
+            list_cloud_files,
+            read_cloud_file,
             sync_cloud_agent_md,
+            list_cloud_schedules,
+            save_cloud_schedule,
+            delete_cloud_schedule,
+            list_cloud_workflows,
+            save_cloud_workflow,
+            run_cloud_workflow,
+            list_cloud_skills,
             send_prompt,
         ])
         .run(tauri::generate_context!())

@@ -1,5 +1,6 @@
 mod bridge;
 mod llm;
+mod store;
 mod workspace;
 
 use axum::{
@@ -209,6 +210,44 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
+async fn run_prompt_pipeline(
+    st: Arc<AppState>,
+    session_id: String,
+    prompt: String,
+    byok: ineedbot_core::ByokConfig,
+    tx: mpsc::Sender<AgentEvent>,
+) {
+    let ineed_up = bridge::check_ineed_health(
+        &st.http,
+        &st.ineed_serve_url,
+        st.ineed_serve_token.as_deref(),
+    )
+    .await;
+
+    if ineed_up {
+        if let Err(err) = bridge::run_via_ineed_serve(
+            &st.http,
+            &st.ineed_serve_url,
+            st.ineed_serve_token.as_deref(),
+            &session_id,
+            &prompt,
+            &tx,
+        )
+        .await
+        {
+            let _ = tx
+                .send(AgentEvent::Note {
+                    session_id: session_id.clone(),
+                    text: format!("ineed serve tidak tersedia ({err}), beralih ke BYOK stream..."),
+                })
+                .await;
+            llm::stream_byok_completion(&st.http, &session_id, &prompt, &byok, &tx).await;
+        }
+    } else {
+        llm::stream_byok_completion(&st.http, &session_id, &prompt, &byok, &tx).await;
+    }
+}
+
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(128);
@@ -268,6 +307,25 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     let _ = tx.send(AgentEvent::PortsList { ports }).await;
                 });
             }
+            ClientEnvelope::ListFiles { subpath } => {
+                let entries = workspace::list_workspace_files(&state.workdir, &subpath);
+                let _ = ev_tx
+                    .send(AgentEvent::FilesList { subpath, entries })
+                    .await;
+            }
+            ClientEnvelope::ReadFile { path } => match workspace::read_workspace_file(&state.workdir, &path) {
+                Ok(content) => {
+                    let _ = ev_tx.send(AgentEvent::FileContent { path, content }).await;
+                }
+                Err(err) => {
+                    let _ = ev_tx
+                        .send(AgentEvent::Error {
+                            session_id: "file".into(),
+                            text: err,
+                        })
+                        .await;
+                }
+            },
             ClientEnvelope::ReadAgentMd => {
                 let content = workspace::read_agent_md(&state.workdir);
                 let _ = ev_tx.send(AgentEvent::AgentMdContent { content }).await;
@@ -275,6 +333,70 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             ClientEnvelope::WriteAgentMd { content } => {
                 let _ = workspace::write_agent_md(&state.workdir, &content);
                 let _ = ev_tx.send(AgentEvent::AgentMdContent { content }).await;
+            }
+            ClientEnvelope::ListSchedules => {
+                let jobs = store::load_schedules(&state.workdir);
+                let _ = ev_tx.send(AgentEvent::SchedulesList { jobs }).await;
+            }
+            ClientEnvelope::SaveSchedule { job } => {
+                let mut jobs = store::load_schedules(&state.workdir);
+                if let Some(existing) = jobs.iter_mut().find(|j| j.id == job.id) {
+                    *existing = job;
+                } else {
+                    jobs.push(job);
+                }
+                store::save_schedules(&state.workdir, &jobs);
+                let _ = ev_tx.send(AgentEvent::SchedulesList { jobs }).await;
+            }
+            ClientEnvelope::DeleteSchedule { id } => {
+                let mut jobs = store::load_schedules(&state.workdir);
+                jobs.retain(|j| j.id != id);
+                store::save_schedules(&state.workdir, &jobs);
+                let _ = ev_tx.send(AgentEvent::SchedulesList { jobs }).await;
+            }
+            ClientEnvelope::ListWorkflows => {
+                let workflows = store::load_workflows(&state.workdir);
+                let _ = ev_tx.send(AgentEvent::WorkflowsList { workflows }).await;
+            }
+            ClientEnvelope::SaveWorkflow { workflow } => {
+                let mut workflows = store::load_workflows(&state.workdir);
+                if let Some(existing) = workflows.iter_mut().find(|w| w.id == workflow.id) {
+                    *existing = workflow;
+                } else {
+                    workflows.push(workflow);
+                }
+                store::save_workflows(&state.workdir, &workflows);
+                let _ = ev_tx.send(AgentEvent::WorkflowsList { workflows }).await;
+            }
+            ClientEnvelope::RunWorkflow {
+                id,
+                session_id,
+                byok,
+            } => {
+                let workflows = store::load_workflows(&state.workdir);
+                if let Some(wf) = workflows.into_iter().find(|w| w.id == id) {
+                    let prompt = format!(
+                        "Jalankan workflow `{}` secara berurutan:\n{}",
+                        wf.name,
+                        wf.steps
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| format!("{}. {}", i + 1, s))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    tokio::spawn(run_prompt_pipeline(
+                        state.clone(),
+                        session_id,
+                        prompt,
+                        byok,
+                        ev_tx.clone(),
+                    ));
+                }
+            }
+            ClientEnvelope::ListSkills => {
+                let skills = store::builtin_skills();
+                let _ = ev_tx.send(AgentEvent::SkillsList { skills }).await;
             }
             ClientEnvelope::RunTask {
                 session_id,
@@ -303,52 +425,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         composed_prompt.push('\n');
                     }
                     composed_prompt.push_str(&prompt);
-
-                    let ineed_up = bridge::check_ineed_health(
-                        &st.http,
-                        &st.ineed_serve_url,
-                        st.ineed_serve_token.as_deref(),
-                    )
-                    .await;
-
-                    if ineed_up {
-                        if let Err(err) = bridge::run_via_ineed_serve(
-                            &st.http,
-                            &st.ineed_serve_url,
-                            st.ineed_serve_token.as_deref(),
-                            &session_id,
-                            &composed_prompt,
-                            &tx,
-                        )
-                        .await
-                        {
-                            let _ = tx
-                                .send(AgentEvent::Note {
-                                    session_id: session_id.clone(),
-                                    text: format!(
-                                        "ineed serve tidak tersedia ({err}), beralih ke BYOK stream..."
-                                    ),
-                                })
-                                .await;
-                            llm::stream_byok_completion(
-                                &st.http,
-                                &session_id,
-                                &composed_prompt,
-                                &byok,
-                                &tx,
-                            )
-                            .await;
-                        }
-                    } else {
-                        llm::stream_byok_completion(
-                            &st.http,
-                            &session_id,
-                            &composed_prompt,
-                            &byok,
-                            &tx,
-                        )
-                        .await;
-                    }
+                    run_prompt_pipeline(st, session_id, composed_prompt, byok, tx).await;
                 });
             }
         }

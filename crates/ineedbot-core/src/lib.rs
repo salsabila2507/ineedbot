@@ -33,7 +33,6 @@ impl ProviderKind {
     }
 }
 
-/// User-supplied BYOK configuration stored locally on device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ByokConfig {
     pub provider: ProviderKind,
@@ -42,13 +41,11 @@ pub struct ByokConfig {
     pub base_url: Option<String>,
 }
 
-/// Customizable avatar configuration: built-in InNeedHood preset, uploaded image, or accent color.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AvatarConfig {
     pub name: String,
     /// "preset" | "image" | "orb"
     pub kind: String,
-    /// e.g. "./avatars/hood-0.png"
     pub preset_path: String,
     pub accent_color: String,
     pub image_data_url: Option<String>,
@@ -60,13 +57,12 @@ impl Default for AvatarConfig {
             name: "ineedbot".to_string(),
             kind: "preset".to_string(),
             preset_path: "./avatars/hood-0.png".to_string(),
-            accent_color: "#6960F1".to_string(),
+            accent_color: "#7C5CFC".to_string(),
             image_data_url: None,
         }
     }
 }
 
-/// Execution mode: Lokal (on-phone) or Cloud (connected to a VPS running `ineedbot-node`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMode {
@@ -74,7 +70,6 @@ pub enum AgentMode {
     Cloud,
 }
 
-/// A saved Cloud (VPS) connection profile. Users can add and switch between multiple Clouds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudProfile {
     pub id: String,
@@ -83,7 +78,6 @@ pub struct CloudProfile {
     pub token: String,
 }
 
-/// Multi-agent profile: each agent has its own avatar, role/AGENT.md instructions, and model override.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentProfile {
     pub id: String,
@@ -92,23 +86,57 @@ pub struct AgentProfile {
     pub avatar: AvatarConfig,
     pub agent_md: String,
     pub model_override: Option<String>,
+    #[serde(default)]
+    pub enabled_skills: Vec<String>,
 }
 
-/// File/Image/ZIP attachment sent with a prompt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachmentPayload {
     pub name: String,
     pub mime: String,
-    /// Base64-encoded file bytes.
     pub data_base64: String,
 }
 
-/// Listening TCP port discovered on the Cloud VPS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortInfo {
     pub port: u16,
     pub process: String,
     pub preview_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleJob {
+    pub id: String,
+    pub name: String,
+    pub interval_mins: u64,
+    pub prompt: String,
+    pub enabled: bool,
+    pub last_run: Option<String>,
+    pub last_result: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowDef {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
 }
 
 /// Client -> Cloud Gateway WebSocket message.
@@ -128,10 +156,34 @@ pub enum ClientEnvelope {
         cmd: String,
     },
     ListPorts,
+    ListFiles {
+        #[serde(default)]
+        subpath: String,
+    },
+    ReadFile {
+        path: String,
+    },
     ReadAgentMd,
     WriteAgentMd {
         content: String,
     },
+    ListSchedules,
+    SaveSchedule {
+        job: ScheduleJob,
+    },
+    DeleteSchedule {
+        id: String,
+    },
+    ListWorkflows,
+    SaveWorkflow {
+        workflow: WorkflowDef,
+    },
+    RunWorkflow {
+        id: String,
+        session_id: String,
+        byok: ByokConfig,
+    },
+    ListSkills,
     Ping,
 }
 
@@ -177,8 +229,25 @@ pub enum AgentEvent {
     PortsList {
         ports: Vec<PortInfo>,
     },
+    FilesList {
+        subpath: String,
+        entries: Vec<WorkspaceEntry>,
+    },
+    FileContent {
+        path: String,
+        content: String,
+    },
     AgentMdContent {
         content: String,
+    },
+    SchedulesList {
+        jobs: Vec<ScheduleJob>,
+    },
+    WorkflowsList {
+        workflows: Vec<WorkflowDef>,
+    },
+    SkillsList {
+        skills: Vec<SkillItem>,
     },
     Pong,
 }
@@ -202,5 +271,23 @@ mod tests {
             }
             _ => panic!("unexpected variant"),
         }
+    }
+
+    #[test]
+    fn roundtrip_schedule_and_workflow() {
+        let env = ClientEnvelope::SaveSchedule {
+            job: ScheduleJob {
+                id: "j1".into(),
+                name: "Hourly check".into(),
+                interval_mins: 60,
+                prompt: "git status".into(),
+                enabled: true,
+                last_run: None,
+                last_result: None,
+            },
+        };
+        let raw = serde_json::to_string(&env).unwrap();
+        let dec: ClientEnvelope = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(dec, ClientEnvelope::SaveSchedule { .. }));
     }
 }
