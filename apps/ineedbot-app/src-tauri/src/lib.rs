@@ -192,6 +192,50 @@ fn save_local_memory(app: AppHandle, agent_id: String, content: String) -> Resul
     fs::write(root.join("MEMORY.md"), content).map_err(|e| format!("Gagal menyimpan memory: {e}"))
 }
 
+fn app_log_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Gagal membaca app_data_dir: {e}"))?;
+    let dir = base.join("logs");
+    fs::create_dir_all(&dir).map_err(|e| format!("Gagal membuat folder logs: {e}"))?;
+    Ok(dir.join("app.log"))
+}
+
+#[tauri::command]
+fn append_app_log(app: AppHandle, level: String, message: String) -> Result<(), String> {
+    let p = app_log_path(&app)?;
+    let mut existing = fs::read_to_string(&p).unwrap_or_default();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    existing.push_str(&format!("[{ts}] [{level}] {message}\n"));
+    if existing.len() > 64_000 {
+        let cut = existing.len() - 48_000;
+        existing = existing[cut..].to_string();
+    }
+    fs::write(&p, existing).map_err(|e| format!("Gagal menulis log: {e}"))
+}
+
+#[tauri::command]
+fn read_app_logs(app: AppHandle) -> Result<String, String> {
+    let p = app_log_path(&app)?;
+    Ok(fs::read_to_string(&p).unwrap_or_default())
+}
+
+#[tauri::command]
+fn clear_app_logs(app: AppHandle) -> Result<(), String> {
+    let p = app_log_path(&app)?;
+    fs::write(&p, "").map_err(|e| format!("Gagal menghapus log: {e}"))
+}
+
+#[tauri::command]
+async fn upload_client_logs(app: AppHandle, endpoint: String, token: String) -> Result<AgentEvent, String> {
+    let logs = read_app_logs(app)?;
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::UploadClientLogs { logs }).await
+}
+
 #[tauri::command]
 async fn check_cloud_health(endpoint: String) -> Result<Value, String> {
     let url = format!("{}/health", endpoint.trim().trim_end_matches('/'));
@@ -795,6 +839,10 @@ pub fn run() {
             list_local_files,
             read_local_file,
             save_local_memory,
+            append_app_log,
+            read_app_logs,
+            clear_app_logs,
+            upload_client_logs,
             check_cloud_health,
             exec_cloud_terminal,
             list_cloud_ports,

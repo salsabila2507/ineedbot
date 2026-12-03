@@ -296,6 +296,19 @@
             </div>
           </div>
           <button id="save-settings-btn" type="button" class="primary-btn">Simpan Pengaturan</button>
+          <div class="card-box">
+            <h4>Setup &amp; Debug Logs</h4>
+            <div class="row-actions">
+              <button id="open-quick-setup-btn" type="button" class="secondary-btn">Quick Setup</button>
+              <button id="refresh-logs-btn" type="button" class="secondary-btn">Muat Log</button>
+              <button id="copy-logs-btn" type="button" class="secondary-btn">Copy Log</button>
+            </div>
+            <div class="row-actions">
+              <button id="upload-logs-btn" type="button" class="primary-btn">Kirim Log ke VPS</button>
+              <button id="clear-logs-btn" type="button" class="secondary-btn">Hapus</button>
+            </div>
+            <pre id="cfg-logs-view" class="file-viewer hidden" style="max-height:180px"></pre>
+          </div>
         </div>
       </section>
 
@@ -358,6 +371,37 @@
           <div id="vault-list" class="card-list"></div>
         </div>
       </section>
+
+      <!-- QUICK SETUP MODAL (PEMULA) -->
+      <div id="quick-setup-modal" class="html-modal hidden">
+        <div class="html-modal-head safe-top">
+          <strong>Setup Cepat ineedbot</strong>
+          <button id="close-quick-setup-btn" type="button" class="secondary-btn">Lewati</button>
+        </div>
+        <div class="scroll-pad safe-bottom">
+          <div class="card-box">
+            <h4>1. Pakai Cloud VPS (1 Kode Pairing)</h4>
+            <p class="muted">Jalankan <code>setup-vps.sh</code> di server lalu paste hasilnya (format: <code>https://url|token</code>):</p>
+            <input id="qs-pairing" type="text" placeholder="https://8787-...instabox.tech|inb_..." />
+            <button id="qs-cloud-btn" type="button" class="primary-btn">Hubungkan Cloud &amp; Mulai</button>
+          </div>
+          <div class="card-box">
+            <h4>2. Atau Pakai Lokal (Tanpa VPS)</h4>
+            <label>Pilih Provider
+              <select id="qs-provider">
+                <option value="gemini">Google Gemini</option>
+                <option value="open_ai">OpenAI</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="open_router">OpenRouter</option>
+                <option value="custom_open_ai">Custom OpenAI-Compatible</option>
+              </select>
+            </label>
+            <label>Tempel API Key <input id="qs-api-key" type="password" placeholder="sk-... / AIza..." /></label>
+            <label>Base URL (opsional) <input id="qs-base-url" type="text" placeholder="Kosong = default provider" /></label>
+            <button id="qs-local-btn" type="button" class="primary-btn">Simpan Lokal &amp; Mulai</button>
+          </div>
+        </div>
+      </div>
 
       <!-- HTML CODE PREVIEW MODAL -->
       <div id="html-preview-modal" class="html-modal hidden">

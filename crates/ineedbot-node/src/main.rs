@@ -74,12 +74,15 @@ async fn main() {
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/ports", get(ports_handler))
+        .route("/logs", get(logs_handler))
         .route("/proxy/:port", any(proxy_root_handler))
         .route("/proxy/:port/", any(proxy_root_handler))
         .route("/proxy/:port/*path", any(proxy_path_handler))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
+
+    store::append_node_log(&workdir, &format!("[startup] ineedbot-node listening on http://{bind_addr}"));
 
     info!(
         "ineedbot-node listening on http://{bind_addr} (workdir: {})",
@@ -113,6 +116,21 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
         "ineed_connected": ineed_ok,
         "workdir": state.workdir.display().to_string()
     }))
+}
+
+async fn logs_handler(
+    headers: HeaderMap,
+    Query(query): Query<AuthQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if !is_authorized(&headers, query.token.as_deref(), &state.auth_token) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    Json(json!({
+        "node_logs": store::read_node_logs(&state.workdir),
+        "client_logs": store::read_client_logs(&state.workdir)
+    }))
+    .into_response()
 }
 
 async fn ports_handler(
@@ -455,12 +473,31 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 let _ = ev_tx.send(AgentEvent::SkillsList { skills }).await;
             }
             ClientEnvelope::BrowserFetch { url } => {
+                store::append_node_log(&state.workdir, &format!("[browser_fetch] {url}"));
                 let client = state.http.clone();
                 let tx = ev_tx.clone();
                 tokio::spawn(async move {
                     let ev = fetch_browser_page(&client, &url).await;
                     let _ = tx.send(ev).await;
                 });
+            }
+            ClientEnvelope::UploadClientLogs { logs } => {
+                store::save_client_logs(&state.workdir, &logs);
+                store::append_node_log(&state.workdir, &format!("[logs] client logs uploaded ({} bytes)", logs.len()));
+                let _ = ev_tx
+                    .send(AgentEvent::LogsContent {
+                        node_logs: store::read_node_logs(&state.workdir),
+                        client_logs: store::read_client_logs(&state.workdir),
+                    })
+                    .await;
+            }
+            ClientEnvelope::ReadLogs => {
+                let _ = ev_tx
+                    .send(AgentEvent::LogsContent {
+                        node_logs: store::read_node_logs(&state.workdir),
+                        client_logs: store::read_client_logs(&state.workdir),
+                    })
+                    .await;
             }
             ClientEnvelope::RunTask {
                 session_id,

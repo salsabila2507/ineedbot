@@ -57,7 +57,18 @@ let vaultEntries = [];
 let currentSessionId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
 let toastTimer = null;
 
+function appLog(level, msg) {
+  const line = String(msg || "");
+  if (invoke) {
+    invoke("append_app_log", { level, message: line }).catch(() => {});
+  }
+}
+
+window.addEventListener("error", (ev) => appLog("JS_ERROR", `${ev.message} (${ev.filename}:${ev.lineno})`));
+window.addEventListener("unhandledrejection", (ev) => appLog("PROMISE_ERR", String(ev.reason)));
+
 function showToast(msg, isErr = false) {
+  if (isErr) appLog("TOAST_ERR", msg);
   const t = el("toast");
   if (!t) return;
   t.textContent = msg;
@@ -479,6 +490,10 @@ async function init() {
     if (raw) settings = JSON.parse(raw);
   }
   applySettingsToUI();
+  const activeCloud = getActiveCloud();
+  if (!settings.byok?.api_key && !activeCloud?.token && !localStorage.getItem("ineedbot_qs_dismissed")) {
+    el("quick-setup-modal").classList.remove("hidden");
+  }
 
   if (listen) {
     await listen("agent-event", ({ payload }) => {
@@ -1278,6 +1293,92 @@ el("save-settings-btn").addEventListener("click", async () => {
   applySettingsToUI();
   showToast("Pengaturan tersimpan ✓");
   showScreen("threads");
+});
+
+// Quick Setup & Debug Logs
+el("open-quick-setup-btn").addEventListener("click", () => {
+  el("quick-setup-modal").classList.remove("hidden");
+});
+el("close-quick-setup-btn").addEventListener("click", () => {
+  localStorage.setItem("ineedbot_qs_dismissed", "1");
+  el("quick-setup-modal").classList.add("hidden");
+});
+el("qs-cloud-btn").addEventListener("click", async () => {
+  const raw = el("qs-pairing").value.trim();
+  const sep = raw.indexOf("|");
+  if (sep <= 0 || !raw.slice(sep + 1).trim()) {
+    showToast("Format pairing: https://url|token", true);
+    return;
+  }
+  const endpoint = raw.slice(0, sep).trim();
+  const token = raw.slice(sep + 1).trim();
+  const cloud = getActiveCloud();
+  if (cloud) {
+    cloud.endpoint = endpoint;
+    cloud.token = token;
+  }
+  settings.mode = "cloud";
+  await persistSettings();
+  localStorage.setItem("ineedbot_qs_dismissed", "1");
+  applySettingsToUI();
+  el("quick-setup-modal").classList.add("hidden");
+  showToast("Cloud VPS terhubung ✓");
+});
+el("qs-local-btn").addEventListener("click", async () => {
+  const key = el("qs-api-key").value.trim();
+  if (!key) {
+    showToast("Tempel API Key terlebih dahulu", true);
+    return;
+  }
+  settings.mode = "lokal";
+  settings.byok.provider = el("qs-provider").value;
+  settings.byok.api_key = key;
+  settings.byok.base_url = el("qs-base-url").value.trim() || null;
+  await persistSettings();
+  localStorage.setItem("ineedbot_qs_dismissed", "1");
+  applySettingsToUI();
+  el("quick-setup-modal").classList.add("hidden");
+  showToast("Mode Lokal siap digunakan ✓");
+});
+
+el("refresh-logs-btn").addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    const logs = await invoke("read_app_logs");
+    el("cfg-logs-view").textContent = logs || "(Log kosong)";
+    el("cfg-logs-view").classList.remove("hidden");
+  } catch (err) {
+    showToast(`Gagal baca log: ${err}`, true);
+  }
+});
+el("copy-logs-btn").addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    const logs = await invoke("read_app_logs");
+    copyText(logs || "");
+    showToast("Log disalin ✓");
+  } catch (err) {
+    showToast(String(err), true);
+  }
+});
+el("upload-logs-btn").addEventListener("click", async () => {
+  const cloud = getActiveCloud();
+  if (!invoke || !cloud?.endpoint || !cloud?.token) {
+    showToast("Cloud VPS belum dikonfigurasi", true);
+    return;
+  }
+  try {
+    await invoke("upload_client_logs", { endpoint: cloud.endpoint, token: cloud.token });
+    showToast("Log dikirim ke VPS ✓");
+  } catch (err) {
+    showToast(`Upload log gagal: ${err}`, true);
+  }
+});
+el("clear-logs-btn").addEventListener("click", async () => {
+  if (!invoke) return;
+  await invoke("clear_app_logs");
+  el("cfg-logs-view").textContent = "(Log kosong)";
+  showToast("Log dibersihkan");
 });
 
 // Browser Agent (terisolasi per agent_id)

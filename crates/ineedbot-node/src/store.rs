@@ -116,3 +116,35 @@ pub fn save_vault(workdir: &Path, entries: &[VaultEntry]) {
         let _ = fs::write(p, raw);
     }
 }
+
+pub fn append_node_log(workdir: &Path, line: &str) {
+    let p = state_dir(workdir).join("node.log");
+    let mut existing = fs::read_to_string(&p).unwrap_or_default();
+    existing.push_str(line);
+    if !line.ends_with('\n') {
+        existing.push('\n');
+    }
+    if existing.len() > 64_000 {
+        let cut = existing.len() - 48_000;
+        existing = existing[cut..].to_string();
+    }
+    let _ = fs::write(p, existing);
+}
+
+pub fn read_node_logs(workdir: &Path) -> String {
+    fs::read_to_string(state_dir(workdir).join("node.log")).unwrap_or_default()
+}
+
+pub fn save_client_logs(workdir: &Path, logs: &str) {
+    let p = state_dir(workdir).join("client.log");
+    let trimmed: String = if logs.len() > 64_000 {
+        logs[logs.len() - 64_000..].to_string()
+    } else {
+        logs.to_string()
+    };
+    let _ = fs::write(p, trimmed);
+}
+
+pub fn read_client_logs(workdir: &Path) -> String {
+    fs::read_to_string(state_dir(workdir).join("client.log")).unwrap_or_default()
+}

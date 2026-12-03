@@ -257,6 +257,10 @@ pub enum ClientEnvelope {
     BrowserFetch {
         url: String,
     },
+    UploadClientLogs {
+        logs: String,
+    },
+    ReadLogs,
     Ping,
 }
 
@@ -335,6 +339,10 @@ pub enum AgentEvent {
         status: u16,
         text_preview: String,
         html_preview: String,
+    },
+    LogsContent {
+        node_logs: String,
+        client_logs: String,
     },
     Pong,
 }
