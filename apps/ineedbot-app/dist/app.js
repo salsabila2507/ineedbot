@@ -287,7 +287,20 @@ function renderThreadsList() {
       <button type="button" class="thread-del-btn" aria-label="Hapus thread">×</button>
     `;
     row.addEventListener("click", async (ev) => {
-      if (ev.target.closest(".thread-del-btn")) {
+      const delBtn = ev.target.closest(".thread-del-btn");
+      if (delBtn) {
+        if (delBtn.dataset.armed !== "1") {
+          delBtn.dataset.armed = "1";
+          delBtn.textContent = "Hapus?";
+          showToast("Tap sekali lagi untuk menghapus thread");
+          setTimeout(() => {
+            if (delBtn.isConnected) {
+              delBtn.dataset.armed = "0";
+              delBtn.textContent = "×";
+            }
+          }, 3000);
+          return;
+        }
         threads = threads.filter((t) => t.id !== th.id);
         if (activeThreadByAgent[th.agentId] === th.id) delete activeThreadByAgent[th.agentId];
         saveThreads();
@@ -441,6 +454,9 @@ function appendMessage(role, text, isError = false) {
 }
 
 async function persistSettings() {
+  try {
+    localStorage.setItem("ineedbot_settings_backup_v4", JSON.stringify(settings));
+  } catch {}
   if (invoke) {
     await invoke("save_settings", { settings });
   } else {
@@ -448,17 +464,177 @@ async function persistSettings() {
   }
 }
 
-function processAgentDirectives(agentId, text) {
+function openPortPreview(port, label) {
+  const cloud = getActiveCloud();
+  if (!cloud?.endpoint || !cloud?.token) {
+    showToast("Cloud VPS belum dikonfigurasi", true);
+    return;
+  }
+  showScreen("control");
+  document.querySelectorAll("#view-control .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.sub === "ports"));
+  document.querySelectorAll("#view-control .sub-panel").forEach((p) => p.classList.toggle("active", p.id === "sub-ports"));
+  const base = cloud.endpoint.replace(/\/+$/, "");
+  el("preview-title").textContent = label || `Port ${port}`;
+  el("port-preview-frame").src = `${base}/proxy/${port}/?token=${encodeURIComponent(cloud.token)}`;
+  el("port-preview-wrap").classList.remove("hidden");
+}
+
+function attachVisualPreviewCard(bubble, { kind, title, subtitle, port, url }) {
+  if (!bubble) return;
+  const card = document.createElement("div");
+  card.className = "visual-preview-card";
+  card.innerHTML = `
+    <img class="hidden" alt="Preview" />
+    <div class="visual-preview-foot">
+      <div style="min-width:0;flex:1">
+        <strong style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${title}</strong>
+        <div class="muted">${subtitle}</div>
+      </div>
+      <span class="pill-btn" style="flex-shrink:0">Buka Preview →</span>
+    </div>
+  `;
+  card.addEventListener("click", () => {
+    if (kind === "port" && port) {
+      openPortPreview(port, title);
+    } else if (kind === "browser" && url) {
+      browserMode = "vps";
+      openBrowserUrlForAgent(settings.active_agent_id, url);
+      showScreen("browser");
+    }
+  });
+  bubble.appendChild(card);
+
+  const cloud = getActiveCloud();
+  const targetUrl = kind === "port" && port ? `http://127.0.0.1:${port}/` : url;
+  if (settings.mode === "cloud" && invoke && cloud?.endpoint && cloud?.token && targetUrl) {
+    invoke("fetch_cloud_browser", { endpoint: cloud.endpoint, token: cloud.token, url: targetUrl, agentId: settings.active_agent_id })
+      .then((res) => {
+        if (res?.screenshot_base64) {
+          const img = card.querySelector("img");
+          img.src = `data:image/png;base64,${res.screenshot_base64}`;
+          img.classList.remove("hidden");
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+function showVaultRequestCard(reqObj, agentId) {
+  el("chat-empty").classList.add("hidden");
+  const site = reqObj.site || reqObj.domain || "service";
+  const label = reqObj.label || `Login ${site}`;
+  const card = document.createElement("div");
+  card.className = "approval-card";
+  card.innerHTML = `
+    <div style="font-weight:700;font-size:13px">Permintaan Credential Vault: ${site}</div>
+    <div class="muted">Isi di sini agar tersimpan aman di Vault (tidak muncul di riwayat chat):</div>
+    <label style="font-size:12px">Website / Label <input type="text" class="vr-label" /></label>
+    <label style="font-size:12px">Email / Username <input type="text" class="vr-user" placeholder="user@example.com" /></label>
+    <label style="font-size:12px">Password / Secret <input type="password" class="vr-pass" placeholder="••••••••" /></label>
+    <label style="font-size:12px">Akses
+      <select class="vr-scope">
+        <option value="agent">Khusus Agent Ini</option>
+        <option value="shared">Shared (Semua Agent)</option>
+      </select>
+    </label>
+    <div class="row-actions">
+      <button type="button" class="secondary-btn vr-cancel">Batal</button>
+      <button type="button" class="primary-btn vr-save">Simpan ke Vault &amp; Lanjutkan</button>
+    </div>
+  `;
+  card.querySelector(".vr-label").value = `${label} (${site})`;
+  card.querySelector(".vr-cancel").addEventListener("click", () => {
+    card.remove();
+    showToast("Permintaan Vault dibatalkan");
+  });
+  card.querySelector(".vr-save").addEventListener("click", async () => {
+    const lbl = card.querySelector(".vr-label").value.trim() || label;
+    const usr = card.querySelector(".vr-user").value.trim();
+    const pwd = card.querySelector(".vr-pass").value;
+    const scope = card.querySelector(".vr-scope").value;
+    if (!usr || !pwd) {
+      showToast("Isi Email/Username dan Password", true);
+      return;
+    }
+    const entry = {
+      id: `vault-${Date.now()}`,
+      label: lbl,
+      key_name: `${site}:${usr}`,
+      secret: JSON.stringify({ site, username: usr, password: pwd }),
+      scope,
+      agent_id: scope === "agent" ? agentId : null,
+    };
+    vaultEntries.push(entry);
+    saveVaultStore();
+    renderVaultList();
+    const cloud = getActiveCloud();
+    if (settings.mode === "cloud" && invoke && cloud?.endpoint && cloud?.token) {
+      try {
+        await invoke("save_cloud_vault", { endpoint: cloud.endpoint, token: cloud.token, entry });
+      } catch {}
+    }
+    card.remove();
+    showToast(`Credential ${site} disimpan ke Vault ✓`);
+    submitPrompt(`Credential untuk ${site} (${usr}) sudah disimpan di Vault dengan label "${lbl}". Silakan lanjutkan.`, null, true);
+  });
+  el("messages").appendChild(card);
+  el("chat-scroll").scrollTop = el("chat-scroll").scrollHeight;
+}
+
+function processAgentDirectives(agentId, text, bubble) {
   const clean = String(text || "");
+  const agent = settings.agents.find((a) => a.id === agentId) || getActiveAgent();
+
+  // 0. [VAULT_REQUEST:{...}] -> Agent-initiated credential card
+  const vaultMatch = clean.match(/\[VAULT_REQUEST:(\{[\s\S]*?\})\]/i);
+  if (vaultMatch) {
+    try {
+      const reqObj = JSON.parse(vaultMatch[1]);
+      showVaultRequestCard(reqObj, agentId);
+    } catch {}
+  }
+
+  // 1. Agent-proposed Draft Approval ([ACTION_DRAFT]...[/ACTION_DRAFT])
+  const draftMatch = clean.match(/\[ACTION_DRAFT\]([\s\S]*?)\[\/ACTION_DRAFT\]/i);
+  if (draftMatch && draftMatch[1]?.trim()) {
+    showDraftApprovalCard(draftMatch[1].trim(), "Aksi Agent Menunggu Persetujuan");
+  }
+
+  // 2. [OPEN_BROWSER:url]
   const openMatches = [...clean.matchAll(/\[OPEN_BROWSER:([^\]]+)\]/gi)];
   openMatches.forEach((m) => {
     const url = (m[1] || "").trim();
-    if (url) {
+    if (!url) return;
+    if (agent?.permission_mode === "always_ask" && !draftMatch) {
+      showDraftApprovalCard(`Buka URL di Browser:\n${url}`, "Izin Buka Browser");
+    } else {
+      browserMode = "vps";
       openBrowserUrlForAgent(agentId, url);
-      showToast(`Membuka di Browser: ${url}`);
+      attachVisualPreviewCard(bubble, {
+        kind: "browser",
+        title: url,
+        subtitle: "Preview Browser · Tap untuk buka tab Browser",
+        url,
+      });
     }
   });
 
+  // 3. [PORT_PREVIEW:port] or localhost:PORT / 127.0.0.1:PORT in agent reply
+  const portSet = new Set();
+  for (const m of clean.matchAll(/\[PORT_PREVIEW:(\d{2,5})\]/gi)) portSet.add(Number(m[1]));
+  for (const m of clean.matchAll(/(?:localhost|127\.0\.0\.1):(\d{2,5})/gi)) portSet.add(Number(m[1]));
+  portSet.forEach((port) => {
+    if (port > 0 && port < 65536 && port !== 8787 && port !== 7777) {
+      attachVisualPreviewCard(bubble, {
+        kind: "port",
+        title: `Port ${port} Live Preview`,
+        subtitle: "Tap untuk langsung buka Port Preview",
+        port,
+      });
+    }
+  });
+
+  // 4. [MEMORY_ADD:...]
   const memMatches = [...clean.matchAll(/\[MEMORY_ADD:([^\]]+)\]/gi)];
   if (memMatches.length) {
     const curMem = (memoryByAgent[agentId] || "").trim();
@@ -489,6 +665,17 @@ async function init() {
     const raw = localStorage.getItem("ineedbot_settings_v3");
     if (raw) settings = JSON.parse(raw);
   }
+  try {
+    const bak = JSON.parse(localStorage.getItem("ineedbot_settings_backup_v4") || "null");
+    if (bak) {
+      if (!settings.byok?.api_key && bak.byok?.api_key) {
+        settings.byok = bak.byok;
+      }
+      if (bak.clouds?.[0]?.token && !settings.clouds?.[0]?.token) {
+        settings.clouds = bak.clouds;
+      }
+    }
+  } catch {}
   applySettingsToUI();
   const activeCloud = getActiveCloud();
   if (!settings.byok?.api_key && !activeCloud?.token && !localStorage.getItem("ineedbot_qs_dismissed")) {
@@ -529,7 +716,8 @@ async function init() {
           saveThreads();
           renderThreadsList();
         }
-        if (finalText) processAgentDirectives(agId, finalText);
+        const finalBubble = activeBotBubble;
+        if (finalText) processAgentDirectives(agId, finalText, finalBubble);
         activeBotBubble = null;
         activeBotRaw = "";
         activeThoughtEl = null;
@@ -549,20 +737,13 @@ async function init() {
   }
 }
 
-function needsDraftApproval(agent, prompt) {
-  const mode = agent?.permission_mode || "ask";
-  if (mode === "turbo") return false;
-  if (mode === "always_ask") return true;
-  return /\b(kirim email|send email|hapus semua|rm -rf|deploy|publish|transfer|bayar|submit)\b/i.test(prompt);
-}
-
-function showDraftApprovalCard(prompt, attachments) {
+function showDraftApprovalCard(draftText, heading = "Draft Preview & Approval") {
   el("chat-empty").classList.add("hidden");
   const card = document.createElement("div");
   card.className = "approval-card";
   card.innerHTML = `
-    <div style="font-weight:700;font-size:13px">Draft Preview &amp; Approval</div>
-    <div class="muted">Periksa atau edit draft sebelum dijalankan oleh agent:</div>
+    <div style="font-weight:700;font-size:13px">${heading}</div>
+    <div class="muted">Periksa atau edit draft aksi agent sebelum dijalankan:</div>
     <textarea class="approval-textarea" rows="3"></textarea>
     <div class="row-actions">
       <button type="button" class="secondary-btn ap-cancel">Cancel</button>
@@ -571,11 +752,11 @@ function showDraftApprovalCard(prompt, attachments) {
     </div>
   `;
   const ta = card.querySelector(".approval-textarea");
-  ta.value = prompt;
+  ta.value = draftText;
   ta.readOnly = true;
   card.querySelector(".ap-cancel").addEventListener("click", () => {
     card.remove();
-    showToast("Aksi dibatalkan");
+    showToast("Aksi agent dibatalkan");
   });
   card.querySelector(".ap-edit").addEventListener("click", () => {
     ta.readOnly = false;
@@ -584,7 +765,7 @@ function showDraftApprovalCard(prompt, attachments) {
   card.querySelector(".ap-send").addEventListener("click", () => {
     const edited = ta.value.trim();
     card.remove();
-    if (edited) submitPrompt(edited, attachments, true);
+    if (edited) submitPrompt(`Disetujui, jalankan sekarang:\n${edited}`, null, true);
   });
   el("messages").appendChild(card);
   el("chat-scroll").scrollTop = el("chat-scroll").scrollHeight;
@@ -596,17 +777,10 @@ async function submitPrompt(text, overrideAttachments = null, approved = false) 
   if (!prompt && atts.length === 0) return;
 
   const agent = getActiveAgent();
-  if (!approved && needsDraftApproval(agent, prompt)) {
-    el("prompt-input").value = "";
-    pendingAttachments = [];
-    renderAttachments();
-    showDraftApprovalCard(prompt, atts);
-    return;
-  }
-
   const openMatch = prompt.match(/^(?:tolong\s+)?buka(?:kan)?\s+([^\s]+)$/i);
   if (openMatch) {
     const target = openMatch[1].toLowerCase() === "google" ? "https://www.google.com" : openMatch[1];
+    browserMode = "vps";
     openBrowserUrlForAgent(agent.id, target);
     showToast(`Membuka ${target} di Browser`);
   }
@@ -784,13 +958,16 @@ el("mic-btn").addEventListener("click", () => {
 });
 
 // Control computer sub-tabs
-document.querySelectorAll(".seg-btn").forEach((btn) => {
+document.querySelectorAll("#view-control .seg-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".sub-panel").forEach((p) => p.classList.remove("active"));
+    const sub = btn.dataset.sub;
+    const panel = sub ? el(`sub-${sub}`) : null;
+    if (!panel) return;
+    document.querySelectorAll("#view-control .seg-btn").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll("#view-control .sub-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
-    el(`sub-${btn.dataset.sub}`).classList.add("active");
-    if (btn.dataset.sub === "files") loadFiles(currentSubpath);
+    panel.classList.add("active");
+    if (sub === "files") loadFiles(currentSubpath);
   });
 });
 
@@ -1438,7 +1615,14 @@ function renderBrowser() {
   el("browser-reader").classList.toggle("hidden", !isVps);
 
   if (isVps) {
-    el("browser-reader-meta").textContent = cur.readerMeta || "Mode VPS Reader — klik Buka untuk mengambil halaman lewat VPS.";
+    el("browser-reader-meta").textContent = cur.readerMeta || "Mode VPS Reader — klik Buka untuk mengambil halaman lewat Chromium VPS.";
+    const shotImg = el("browser-reader-img");
+    if (cur.screenshotBase64) {
+      shotImg.src = `data:image/png;base64,${cur.screenshotBase64}`;
+      shotImg.classList.remove("hidden");
+    } else {
+      shotImg.classList.add("hidden");
+    }
     el("browser-reader-text").textContent = cur.readerText || "";
   } else if (el("browser-frame").src !== cur.url) {
     el("browser-frame").src = cur.url;
@@ -1468,16 +1652,18 @@ async function openBrowserUrlForAgent(agentId, rawUrl, pushHist = true) {
       if (agentId === settings.active_agent_id) renderBrowser();
       return;
     }
-    cur.readerMeta = `Mengambil ${url} dari VPS...`;
+    cur.readerMeta = `Merender ${url} dengan Chromium di VPS...`;
     cur.readerText = "";
+    cur.screenshotBase64 = null;
     if (agentId === settings.active_agent_id) renderBrowser();
     try {
-      const res = await invoke("fetch_cloud_browser", { endpoint: cloud.endpoint, token: cloud.token, url });
+      const res = await invoke("fetch_cloud_browser", { endpoint: cloud.endpoint, token: cloud.token, url, agentId });
       if (res?.type === "browser_page") {
         cur.url = res.url || url;
         cur.title = (res.title || cur.title).slice(0, 24);
         cur.readerMeta = `${res.title} · HTTP ${res.status} · ${res.url}`;
         cur.readerText = res.text_preview || "(Konten teks kosong)";
+        cur.screenshotBase64 = res.screenshot_base64 || null;
       } else {
         cur.readerMeta = res?.text || "Gagal memuat halaman.";
       }

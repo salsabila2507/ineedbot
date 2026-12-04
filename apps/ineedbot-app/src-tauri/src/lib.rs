@@ -436,8 +436,13 @@ async fn list_cloud_skills(endpoint: String, token: String) -> Result<AgentEvent
 }
 
 #[tauri::command]
-async fn fetch_cloud_browser(endpoint: String, token: String, url: String) -> Result<AgentEvent, String> {
-    ws_roundtrip(&endpoint, &token, ClientEnvelope::BrowserFetch { url }).await
+async fn fetch_cloud_browser(
+    endpoint: String,
+    token: String,
+    url: String,
+    agent_id: Option<String>,
+) -> Result<AgentEvent, String> {
+    ws_roundtrip(&endpoint, &token, ClientEnvelope::BrowserFetch { url, agent_id }).await
 }
 
 #[tauri::command]
@@ -691,7 +696,7 @@ async fn run_local_byok(
     } else {
         agent_md
     };
-    sys_prompt.push_str("\n\n[Kemampuan Aplikasi]\n- Aplikasi ini punya tab Browser in-app; jika user minta buka situs/URL, sertakan `[OPEN_BROWSER:https://...]`.\n- Jika ada info penting untuk diingat lintas sesi, sertakan `[MEMORY_ADD:ringkasan]`.\n- Pahami bahasa santai Indonesia dan manfaatkan konteks percakapan sesi ini.");
+    sys_prompt.push_str("\n\n[Kemampuan Aplikasi]\n- Aplikasi ini punya tab Browser in-app; jika user minta buka situs/URL, sertakan `[OPEN_BROWSER:https://...]`.\n- Jika Anda menjalankan web/server di port tertentu, sertakan `[PORT_PREVIEW:PORT]` agar chat menampilkan kartu preview yang bisa langsung diklik.\n- Jika butuh login/credential yang belum ada di Vault, JANGAN minta password di chat; emit `[VAULT_REQUEST:{\"site\":\"domain.com\",\"label\":\"Login\",\"fields\":[\"username\",\"password\"]}]`.\n- Jika Mode Permission bukan turbo dan aksi bersifat eksternal/sensitif, tampilkan draft di `[ACTION_DRAFT]...[/ACTION_DRAFT]` sebelum eksekusi.\n- Jika ada info penting untuk diingat lintas sesi, sertakan `[MEMORY_ADD:ringkasan]`.\n- Pahami bahasa santai Indonesia dan manfaatkan konteks percakapan sesi ini.");
     if !memory.trim().is_empty() {
         sys_prompt.push_str("\n\n[Agent Memory]\n");
         sys_prompt.push_str(memory.trim());

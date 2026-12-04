@@ -256,6 +256,8 @@ pub enum ClientEnvelope {
     ListSkills,
     BrowserFetch {
         url: String,
+        #[serde(default)]
+        agent_id: Option<String>,
     },
     UploadClientLogs {
         logs: String,
@@ -339,6 +341,8 @@ pub enum AgentEvent {
         status: u16,
         text_preview: String,
         html_preview: String,
+        #[serde(default)]
+        screenshot_base64: Option<String>,
     },
     LogsContent {
         node_logs: String,

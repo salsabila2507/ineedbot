@@ -472,12 +472,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 let skills = store::builtin_skills();
                 let _ = ev_tx.send(AgentEvent::SkillsList { skills }).await;
             }
-            ClientEnvelope::BrowserFetch { url } => {
+            ClientEnvelope::BrowserFetch { url, agent_id } => {
                 store::append_node_log(&state.workdir, &format!("[browser_fetch] {url}"));
+                let agent_dir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
                 let client = state.http.clone();
                 let tx = ev_tx.clone();
                 tokio::spawn(async move {
-                    let ev = fetch_browser_page(&client, &url).await;
+                    let ev = fetch_browser_page(&client, &url, &agent_dir).await;
                     let _ = tx.send(ev).await;
                 });
             }
@@ -530,8 +531,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     composed_prompt.push_str("- Anda berjalan di aplikasi mobile ineedbot yang memiliki fitur: Browser in-app per agent, Control computer (Terminal, Files di workspace Anda, Ports & Preview via /proxy/:port/), Memory per agent, dan Vault credential.\n");
                     composed_prompt.push_str("- Pahami bahasa Indonesia santai/singkat (misal 'grop/taruh ke port', 'landing page tadi', 'buka google'). Selalu cek isi workspace atau port aktif secara proaktif sebelum bertanya balik.\n");
                     composed_prompt.push_str("- Jika user meminta membuka situs/URL di browser, sertakan tag `[OPEN_BROWSER:https://...]` di jawaban Anda agar tab Browser APK langsung membukanya.\n");
+                    composed_prompt.push_str("- Jika Anda membuat/menjalankan web server atau landing page di suatu port (misal port 8090), WAJIB sertakan tag `[PORT_PREVIEW:8090]` (sesuai port-nya) di jawaban akhir agar chat langsung menampilkan kartu preview visual yang bisa diklik ke Port Preview.\n");
                     composed_prompt.push_str("- Jika ada fakta/preferensi penting yang perlu diingat lintas sesi, tambahkan tag `[MEMORY_ADD:ringkasan singkat]`.\n");
-                    composed_prompt.push_str(&format!("- Mode Permission: {:?} (approved={}). Jika belum approved dan aksi bersifat eksternal/sensitif (seperti kirim email atau hapus massal), tampilkan draft preview dulu.\n\n", permission_mode, approved));
+                    composed_prompt.push_str("- Jika Anda butuh credential login (email/username/password/API key) untuk suatu situs/layanan yang belum ada di Vault, JANGAN minta user mengetik password di chat! Emit tag `[VAULT_REQUEST:{\"site\":\"x.com\",\"label\":\"Login X\",\"fields\":[\"username\",\"password\"]}]` agar aplikasi menampilkan kartu form Vault aman untuk diisi user.\n");
+                    composed_prompt.push_str(&format!("- Mode Permission: {:?} (approved={}). ATURAN APPROVAL: Jika approved=false dan Mode Permission adalah AlwaysAsk (atau Ask untuk aksi eksternal/sensitif seperti kirim email, POST/publish ke layanan luar, konek layanan baru, atau hapus massal), JANGAN eksekusi aksi eksternal itu dulu! Tulis rancangan/draft aksinya di dalam tag `[ACTION_DRAFT]isi draft atau rencana aksi yang akan dijalankan[/ACTION_DRAFT]` agar user bisa Cancel/Edit/Kirim.\n\n", permission_mode, approved));
 
                     if !ports.is_empty() {
                         composed_prompt.push_str("[Listening Ports Currently Active]\n");
@@ -604,39 +607,99 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     writer.abort();
 }
 
-async fn fetch_browser_page(client: &reqwest::Client, raw_url: &str) -> AgentEvent {
+async fn capture_chromium_screenshot(url: &str, agent_dir: &std::path::Path) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let bins = ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "chromium", "chromium-browser", "google-chrome"];
+    let bin = bins.iter().find(|b| std::path::Path::new(b).exists() || !b.starts_with('/')).copied()?;
+    let profile_dir = agent_dir.join("browser_profile");
+    let _ = std::fs::create_dir_all(&profile_dir);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_png = std::env::temp_dir().join(format!("ineedbot_shot_{ts}.png"));
+    let shot_arg = format!("--screenshot={}", tmp_png.display());
+    let data_arg = format!("--user-data-dir={}", profile_dir.display());
+    let fut = tokio::process::Command::new(bin)
+        .args([
+            "--headless",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--hide-scrollbars",
+            "--window-size=1280,800",
+            "--virtual-time-budget=3500",
+            &data_arg,
+            &shot_arg,
+            url,
+        ])
+        .output();
+    if let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(18), fut).await {
+        if out.status.success() || tmp_png.exists() {
+            if let Ok(bytes) = std::fs::read(&tmp_png) {
+                let _ = std::fs::remove_file(&tmp_png);
+                if !bytes.is_empty() {
+                    return Some(B64.encode(bytes));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_png);
+    None
+}
+
+async fn fetch_browser_page(
+    client: &reqwest::Client,
+    raw_url: &str,
+    agent_dir: &std::path::Path,
+) -> AgentEvent {
     let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
         raw_url.trim().to_string()
     } else {
         format!("https://{}", raw_url.trim())
     };
-    let resp = match client
+    let shot_fut = capture_chromium_screenshot(&url, agent_dir);
+    let http_fut = client
         .get(&url)
-        .header(reqwest::header::USER_AGENT, "ineedbot-browser/0.1")
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36")
         .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return AgentEvent::Error {
-                session_id: "browser".into(),
-                text: format!("Gagal membuka {url}: {e}"),
+        .send();
+
+    let (screenshot_base64, http_res) = tokio::join!(shot_fut, http_fut);
+    match http_res {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let final_url = resp.url().to_string();
+            let body = resp.text().await.unwrap_or_default();
+            let title = extract_html_title(&body).unwrap_or_else(|| final_url.clone());
+            let text_preview = strip_html_tags(&body).chars().take(6000).collect();
+            let html_preview = body.chars().take(120_000).collect();
+            AgentEvent::BrowserPage {
+                url: final_url,
+                title,
+                status,
+                text_preview,
+                html_preview,
+                screenshot_base64,
             }
         }
-    };
-    let status = resp.status().as_u16();
-    let final_url = resp.url().to_string();
-    let body = resp.text().await.unwrap_or_default();
-    let title = extract_html_title(&body).unwrap_or_else(|| final_url.clone());
-    let text_preview = strip_html_tags(&body).chars().take(6000).collect();
-    let html_preview = body.chars().take(120_000).collect();
-    AgentEvent::BrowserPage {
-        url: final_url,
-        title,
-        status,
-        text_preview,
-        html_preview,
+        Err(e) => {
+            if screenshot_base64.is_some() {
+                AgentEvent::BrowserPage {
+                    url: url.clone(),
+                    title: url,
+                    status: 200,
+                    text_preview: "(Halaman dirender via Chromium)".to_string(),
+                    html_preview: String::new(),
+                    screenshot_base64,
+                }
+            } else {
+                AgentEvent::Error {
+                    session_id: "browser".into(),
+                    text: format!("Gagal membuka {url}: {e}"),
+                }
+            }
+        }
     }
 }
 
