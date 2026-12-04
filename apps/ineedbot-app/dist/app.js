@@ -1644,24 +1644,32 @@ el("close-quick-setup-btn").addEventListener("click", () => {
 });
 el("qs-cloud-btn").addEventListener("click", async () => {
   const raw = el("qs-pairing").value.trim();
-  const sep = raw.indexOf("|");
-  if (sep <= 0 || !raw.slice(sep + 1).trim()) {
-    showToast("Format pairing: https://url|token", true);
+  if (!raw) {
+    showToast("Tempel URL ineed / VPS terlebih dahulu", true);
     return;
   }
-  const endpoint = raw.slice(0, sep).trim();
-  const token = raw.slice(sep + 1).trim();
+  const sep = raw.indexOf("|");
+  const endpoint = (sep > 0 ? raw.slice(0, sep) : raw).trim().replace(/\/+$/, "");
+  const token = sep > 0 ? raw.slice(sep + 1).trim() : "";
+  if (!/^https?:\/\//i.test(endpoint)) {
+    showToast("URL harus diawali http:// atau https://", true);
+    return;
+  }
   const cloud = getActiveCloud();
   if (cloud) {
     cloud.endpoint = endpoint;
-    cloud.token = token;
+    if (token) cloud.token = token;
   }
   settings.mode = "cloud";
   await persistSettings();
   localStorage.setItem("ineedbot_qs_dismissed", "1");
   applySettingsToUI();
   el("quick-setup-modal").classList.add("hidden");
-  showToast("Cloud VPS terhubung ✓");
+  showToast("Terhubung ke server ✓");
+});
+el("qs-copy-cmd-btn").addEventListener("click", () => {
+  copyText("curl -fsSL https://raw.githubusercontent.com/salsabila2507/ineedbot/main/scripts/setup-vps.sh | bash");
+  showToast("Perintah setup VPS disalin ✓");
 });
 el("qs-local-btn").addEventListener("click", async () => {
   const key = el("qs-api-key").value.trim();

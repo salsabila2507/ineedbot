@@ -48,7 +48,10 @@ async fn main() {
         .init();
 
     let bind_addr: SocketAddr = std::env::var("INEEDBOT_BIND")
-        .unwrap_or_else(|_| "0.0.0.0:8787".to_string())
+        .unwrap_or_else(|_| {
+            let port = std::env::var("INEEDBOT_PORT").unwrap_or_else(|_| "8787".to_string());
+            format!("0.0.0.0:{port}")
+        })
         .parse()
         .expect("invalid INEEDBOT_BIND");
 
@@ -62,6 +65,28 @@ async fn main() {
         .unwrap_or_else(|_| "http://127.0.0.1:7777".to_string());
     let ineed_serve_token = std::env::var("INEED_SERVE_TOKEN").ok();
     let workdir = workspace::workspace_dir();
+
+    // Auto-start `ineed serve` in the background if local 127.0.0.1:7777 is offline and `ineed` exists.
+    {
+        let http_check = Client::new();
+        let serve_url = ineed_serve_url.clone();
+        let wd = workdir.clone();
+        tokio::spawn(async move {
+            let health = format!("{}/health", serve_url.trim_end_matches('/'));
+            if http_check.get(&health).send().await.is_err() {
+                let started = tokio::process::Command::new("ineed")
+                    .arg("serve")
+                    .current_dir(&wd)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok();
+                if started {
+                    store::append_node_log(&wd, "[startup] auto-started `ineed serve`");
+                }
+            }
+        });
+    }
 
     let state = Arc::new(AppState {
         http: Client::new(),

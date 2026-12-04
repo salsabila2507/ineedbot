@@ -420,10 +420,14 @@
         </div>
         <div class="scroll-pad safe-bottom">
           <div class="card-box">
-            <h4>1. Pakai Cloud VPS (1 Kode Pairing)</h4>
-            <p class="muted">Jalankan <code>setup-vps.sh</code> di server lalu paste hasilnya (format: <code>https://url|token</code>):</p>
-            <input id="qs-pairing" type="text" placeholder="https://8787-...instabox.tech|inb_..." />
-            <button id="qs-cloud-btn" type="button" class="primary-btn">Hubungkan Cloud &amp; Mulai</button>
+            <h4>1. Hubungkan ke ineed / Cloud VPS</h4>
+            <p class="muted">Tempel URL <code>ineed serve</code> Anda langsung (contoh <code>https://7777-...</code>) atau kode pairing <code>https://url|token</code>:</p>
+            <input id="qs-pairing" type="text" placeholder="https://... (atau https://url|token)" />
+            <button id="qs-cloud-btn" type="button" class="primary-btn">Hubungkan &amp; Mulai</button>
+            <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+              <div class="muted" style="font-size:12px;margin-bottom:6px">Butuh fitur penuh (Browser Chromium, Terminal, Auto-Start)? Copy 1 baris ini ke VPS:</div>
+              <button id="qs-copy-cmd-btn" type="button" class="secondary-btn" style="width:100%">Copy Perintah Setup VPS (1 Klik)</button>
+            </div>
           </div>
           <div class="card-box">
             <h4>2. Atau Pakai Lokal (Tanpa VPS)</h4>

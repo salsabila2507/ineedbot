@@ -248,9 +248,13 @@ async fn check_cloud_health(endpoint: String) -> Result<Value, String> {
     if !resp.status().is_success() {
         return Err(format!("Cloud status {}", resp.status()));
     }
-    resp.json::<Value>()
+    let body = resp
+        .text()
         .await
-        .map_err(|e| format!("Respons Cloud tidak valid: {e}"))
+        .map_err(|e| format!("Gagal membaca respons Cloud: {e}"))?;
+    Ok(serde_json::from_str::<Value>(&body).unwrap_or_else(|_| {
+        serde_json::json!({ "ok": true, "kind": "ineed-serve", "raw": body.trim() })
+    }))
 }
 
 async fn ws_roundtrip(endpoint: &str, token: &str, envelope: ClientEnvelope) -> Result<AgentEvent, String> {
@@ -456,9 +460,20 @@ async fn run_cloud_workflow(
         .ok_or_else(|| "Belum ada profil Cloud yang dipilih".to_string())?
         .clone();
     let ws_url = to_ws_url(&cloud.endpoint, &cloud.token);
-    let (mut ws, _) = connect_async(&ws_url)
-        .await
-        .map_err(|e| format!("Gagal konek ke Cloud WebSocket: {e}"))?;
+    let ws_conn = connect_async(&ws_url).await;
+    let mut ws = match ws_conn {
+        Ok((ws, _)) => ws,
+        Err(ws_err) => {
+            // Fallback: connect directly to `ineed serve` (GET /events + POST /task) if endpoint is `ineed`.
+            if run_direct_ineed_serve(&app, &cloud.endpoint, &cloud.token, &session_id, &prompt)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            return Err(format!("Gagal konek ke Cloud WebSocket: {ws_err}"));
+        }
+    };
 
     let req = ClientEnvelope::RunWorkflow {
         id: workflow_id,
@@ -479,6 +494,105 @@ async fn run_cloud_workflow(
         let _ = app.emit("agent-event", &ev);
         if is_terminal {
             break;
+        }
+    }
+    Ok(())
+}
+
+async fn run_direct_ineed_serve(
+    app: &AppHandle,
+    endpoint: &str,
+    token: &str,
+    session_id: &str,
+    prompt: &str,
+) -> Result<(), String> {
+    let base = endpoint.trim().trim_end_matches('/');
+    let client = Client::new();
+    let mut ev_req = client.get(format!("{base}/events"));
+    if !token.trim().is_empty() {
+        ev_req = ev_req.bearer_auth(token.trim());
+    }
+    let ev_resp = ev_req.send().await.map_err(|e| e.to_string())?;
+    if !ev_resp.status().is_success() {
+        return Err(format!("HTTP {}", ev_resp.status()));
+    }
+
+    let client_post = client.clone();
+    let task_url = format!("{base}/task");
+    let tok = token.trim().to_string();
+    let prompt_owned = prompt.to_string();
+    tokio::spawn(async move {
+        let mut req = client_post
+            .post(&task_url)
+            .json(&serde_json::json!({ "text": prompt_owned }));
+        if !tok.is_empty() {
+            req = req.bearer_auth(&tok);
+        }
+        let _ = req.send().await;
+    });
+
+    let mut stream = ev_resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut current_event = String::new();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| e.to_string())?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').to_string();
+            buffer.drain(..=pos);
+            if line.is_empty() {
+                current_event.clear();
+                continue;
+            }
+            if let Some(ev_name) = line.strip_prefix("event:") {
+                current_event = ev_name.trim().to_string();
+                continue;
+            }
+            if let Some(raw_data) = line.strip_prefix("data:") {
+                let Ok(val) = serde_json::from_str::<Value>(raw_data.trim()) else {
+                    continue;
+                };
+                let ev = match current_event.as_str() {
+                    "started" => Some(AgentEvent::Started {
+                        session_id: session_id.to_string(),
+                        text: val["text"].as_str().unwrap_or(prompt).to_string(),
+                    }),
+                    "note" => Some(AgentEvent::Note {
+                        session_id: session_id.to_string(),
+                        text: val["text"].as_str().unwrap_or("").to_string(),
+                    }),
+                    "tool" => Some(AgentEvent::Tool {
+                        session_id: session_id.to_string(),
+                        name: val["name"].as_str().unwrap_or("tool").to_string(),
+                    }),
+                    "text" => Some(AgentEvent::Text {
+                        session_id: session_id.to_string(),
+                        text: val["text"].as_str().unwrap_or("").to_string(),
+                    }),
+                    "done" => Some(AgentEvent::Done {
+                        session_id: session_id.to_string(),
+                        text: val["text"].as_str().unwrap_or("").to_string(),
+                        changed: val["changed"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default(),
+                        aborted: val["aborted"].as_bool().unwrap_or(false),
+                    }),
+                    "error" => Some(AgentEvent::Error {
+                        session_id: session_id.to_string(),
+                        text: val["text"].as_str().unwrap_or("Unknown error").to_string(),
+                    }),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    let is_terminal = matches!(ev, AgentEvent::Done { .. } | AgentEvent::Error { .. });
+                    let _ = app.emit("agent-event", &ev);
+                    if is_terminal {
+                        return Ok(());
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -565,9 +679,20 @@ async fn run_cloud_task(
     cloud: CloudProfile,
 ) -> Result<(), String> {
     let ws_url = to_ws_url(&cloud.endpoint, &cloud.token);
-    let (mut ws, _) = connect_async(&ws_url)
-        .await
-        .map_err(|e| format!("Gagal konek ke Cloud WebSocket: {e}"))?;
+    let ws_conn = connect_async(&ws_url).await;
+    let mut ws = match ws_conn {
+        Ok((ws, _)) => ws,
+        Err(ws_err) => {
+            // Fallback: connect directly to `ineed serve` (GET /events + POST /task) if endpoint is `ineed`.
+            if run_direct_ineed_serve(&app, &cloud.endpoint, &cloud.token, &session_id, &prompt)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            return Err(format!("Gagal konek ke Cloud WebSocket: {ws_err}"));
+        }
+    };
 
     let req = ClientEnvelope::RunTask {
         session_id: session_id.clone(),
@@ -596,6 +721,105 @@ async fn run_cloud_task(
         let _ = app.emit("agent-event", &ev);
         if is_terminal {
             break;
+        }
+    }
+    Ok(())
+}
+
+async fn run_direct_ineed_serve(
+    app: &AppHandle,
+    endpoint: &str,
+    token: &str,
+    session_id: &str,
+    prompt: &str,
+) -> Result<(), String> {
+    let base = endpoint.trim().trim_end_matches('/');
+    let client = Client::new();
+    let mut ev_req = client.get(format!("{base}/events"));
+    if !token.trim().is_empty() {
+        ev_req = ev_req.bearer_auth(token.trim());
+    }
+    let ev_resp = ev_req.send().await.map_err(|e| e.to_string())?;
+    if !ev_resp.status().is_success() {
+        return Err(format!("HTTP {}", ev_resp.status()));
+    }
+
+    let client_post = client.clone();
+    let task_url = format!("{base}/task");
+    let tok = token.trim().to_string();
+    let prompt_owned = prompt.to_string();
+    tokio::spawn(async move {
+        let mut req = client_post
+            .post(&task_url)
+            .json(&serde_json::json!({ "text": prompt_owned }));
+        if !tok.is_empty() {
+            req = req.bearer_auth(&tok);
+        }
+        let _ = req.send().await;
+    });
+
+    let mut stream = ev_resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut current_event = String::new();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| e.to_string())?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').to_string();
+            buffer.drain(..=pos);
+            if line.is_empty() {
+                current_event.clear();
+                continue;
+            }
+            if let Some(ev_name) = line.strip_prefix("event:") {
+                current_event = ev_name.trim().to_string();
+                continue;
+            }
+            if let Some(raw_data) = line.strip_prefix("data:") {
+                let Ok(val) = serde_json::from_str::<Value>(raw_data.trim()) else {
+                    continue;
+                };
+                let ev = match current_event.as_str() {
+                    "started" => Some(AgentEvent::Started {
+                        session_id: session_id.to_string(),
+                        text: val["text"].as_str().unwrap_or(prompt).to_string(),
+                    }),
+                    "note" => Some(AgentEvent::Note {
+                        session_id: session_id.to_string(),
+                        text: val["text"].as_str().unwrap_or("").to_string(),
+                    }),
+                    "tool" => Some(AgentEvent::Tool {
+                        session_id: session_id.to_string(),
+                        name: val["name"].as_str().unwrap_or("tool").to_string(),
+                    }),
+                    "text" => Some(AgentEvent::Text {
+                        session_id: session_id.to_string(),
+                        text: val["text"].as_str().unwrap_or("").to_string(),
+                    }),
+                    "done" => Some(AgentEvent::Done {
+                        session_id: session_id.to_string(),
+                        text: val["text"].as_str().unwrap_or("").to_string(),
+                        changed: val["changed"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default(),
+                        aborted: val["aborted"].as_bool().unwrap_or(false),
+                    }),
+                    "error" => Some(AgentEvent::Error {
+                        session_id: session_id.to_string(),
+                        text: val["text"].as_str().unwrap_or("Unknown error").to_string(),
+                    }),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    let is_terminal = matches!(ev, AgentEvent::Done { .. } | AgentEvent::Error { .. });
+                    let _ = app.emit("agent-event", &ev);
+                    if is_terminal {
+                        return Ok(());
+                    }
+                }
+            }
         }
     }
     Ok(())
