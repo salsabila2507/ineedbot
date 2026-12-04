@@ -928,7 +928,7 @@ function renderChatThreadMenu() {
     btn.type = "button";
     const isAct = th.id === activeId;
     btn.className = `thread-menu-item ${isAct ? "active" : ""}`;
-    const label = idx === 0 && th.title === "Chat Baru" ? "Main chat" : th.title || "Thread";
+    const label = idx === 0 && th.title === "Chat Baru" ? "Main chat" : (th.title && th.title !== "Chat Baru" ? th.title : `Thread ${idx + 1}`);
     btn.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${label}</span><span>${isAct ? "✓" : ""}</span>`;
     btn.addEventListener("click", () => {
       activeThreadByAgent[ag.id] = th.id;

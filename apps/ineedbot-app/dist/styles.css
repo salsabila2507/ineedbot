@@ -944,6 +944,11 @@ input, select, textarea {
   margin: 4px 6px;
 }
 
+.secondary-btn,
+.primary-btn {
+  white-space: nowrap;
+}
+
 .agent-group-label {
   font-size: 12px;
   font-weight: 700;
