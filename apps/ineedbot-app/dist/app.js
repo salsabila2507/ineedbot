@@ -205,7 +205,7 @@ function renderMarkdown(raw) {
 
 function renderBotBubble(div, raw) {
   div.dataset.raw = String(raw || "");
-  div.innerHTML = `${renderMarkdown(raw)}<div class="msg-actions"><button type="button" class="msg-copy-btn">Copy</button></div>`;
+  div.innerHTML = `${renderMarkdown(raw)}<div class="msg-actions"><button type="button" class="msg-copy-btn">Copy</button><button type="button" class="msg-copy-btn msg-branch-btn">Branch</button></div>`;
 }
 
 function applySettingsToUI() {
@@ -244,8 +244,46 @@ function applySettingsToUI() {
   renderActiveChatThread();
 }
 
+function formatRelTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  return d.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
 function renderThreadsList() {
-  const q = (el("thread-search-input").value || "").toLowerCase().trim();
+  const rawQ = el("thread-search-input").value || "";
+  const q = rawQ.toLowerCase().trim();
+  const mentionBox = el("thread-mention-list");
+  if (mentionBox) {
+    if (q.startsWith("@")) {
+      const aq = q.slice(1);
+      const matches = settings.agents.filter((a) => a.name.toLowerCase().includes(aq) || a.role.toLowerCase().includes(aq));
+      mentionBox.innerHTML = "";
+      matches.forEach((ag) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mention-item";
+        btn.innerHTML = `<div class="avatar-sm" style="background:${ag.avatar.accent_color}"><img class="avatar-img" src="${avatarSrc(ag.avatar)}" alt="${ag.name}" /></div><div style="min-width:0"><div style="font-weight:600">@${ag.name}</div><div class="muted" style="font-size:11px">${ag.role}</div></div>`;
+        btn.addEventListener("click", async () => {
+          settings.active_agent_id = ag.id;
+          getOrCreateThread(ag.id, true);
+          el("thread-search-input").value = "";
+          mentionBox.classList.add("hidden");
+          await persistSettings();
+          applySettingsToUI();
+          showScreen("chat");
+        });
+        mentionBox.appendChild(btn);
+      });
+      mentionBox.classList.toggle("hidden", matches.length === 0);
+    } else {
+      mentionBox.classList.add("hidden");
+    }
+  }
   const wrap = el("threads-list");
   wrap.innerHTML = "";
   const activeAgent = getActiveAgent();
@@ -253,7 +291,7 @@ function renderThreadsList() {
     .filter((t) => {
       const ag = settings.agents.find((a) => a.id === t.agentId);
       if (!ag) return false;
-      if (!q) return true;
+      if (!q || q.startsWith("@")) return true;
       const last = t.messages?.[t.messages.length - 1]?.text || "";
       return t.title.toLowerCase().includes(q) || ag.name.toLowerCase().includes(q) || last.toLowerCase().includes(q);
     })
@@ -280,7 +318,7 @@ function renderThreadsList() {
       <div style="flex:1;min-width:0">
         <div style="display:flex;justify-content:space-between;gap:6px;align-items:center">
           <strong style="font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${th.title}</strong>
-          <span class="muted" style="font-size:11px;flex-shrink:0">${ag.name}</span>
+          <span class="muted" style="font-size:11px;flex-shrink:0">${ag.name}${th.updatedAt ? ` · ${formatRelTime(th.updatedAt)}` : ""}</span>
         </div>
         <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${lastMsg.replace(/\n/g, " ")}</div>
       </div>
@@ -647,6 +685,18 @@ function processAgentDirectives(agentId, text, bubble) {
     }
   });
 
+  // 3b. [HTML_PREVIEW]...[/HTML_PREVIEW] -> Sandboxed inline HTML visual preview (OpenBot html_render parity)
+  const htmlMatch = clean.match(/\[HTML_PREVIEW\]([\s\S]*?)\[\/HTML_PREVIEW\]/i);
+  if (htmlMatch && htmlMatch[1]?.trim() && bubble) {
+    const iframe = document.createElement("iframe");
+    iframe.className = "inline-html-preview";
+    iframe.setAttribute("sandbox", "allow-scripts");
+    const bridge = `<script>window.openbotPage={sendMessage:function(t){parent.postMessage({type:"openbot_send",text:String(t||"")},"*")},setContext:function(t){parent.postMessage({type:"openbot_ctx",text:String(t||"")},"*")}};</script>`;
+    iframe.srcdoc = htmlMatch[1].trim().replace(/<\/head>/i, `${bridge}</head>`);
+    if (!iframe.srcdoc.includes("openbotPage")) iframe.srcdoc = bridge + iframe.srcdoc;
+    bubble.appendChild(iframe);
+  }
+
   // 4. [MEMORY_ADD:...]
   const memMatches = [...clean.matchAll(/\[MEMORY_ADD:([^\]]+)\]/gi)];
   if (memMatches.length) {
@@ -1000,6 +1050,20 @@ el("messages").addEventListener("click", (e) => {
     copyText(decodeURIComponent(codeBtn.dataset.copy));
     codeBtn.textContent = "Copied";
     setTimeout(() => (codeBtn.textContent = "Copy"), 1200);
+    return;
+  }
+  const branchBtn = e.target.closest(".msg-branch-btn");
+  if (branchBtn) {
+    const bubble = branchBtn.closest(".msg");
+    const raw = (bubble?.dataset?.raw || bubble?.innerText || "").trim();
+    const ag = getActiveAgent();
+    const newTh = getOrCreateThread(ag.id, true);
+    newTh.title = `Branch: ${raw.slice(0, 26)}`;
+    newTh.messages.push({ role: "bot", text: raw });
+    saveThreads();
+    renderThreadsList();
+    renderActiveChatThread();
+    showToast("Thread cabang dibuat");
     return;
   }
   const msgCopyBtn = e.target.closest(".msg-copy-btn");
@@ -1830,6 +1894,17 @@ el("browser-ask-vps-btn").addEventListener("click", () => {
   showScreen("chat");
   el("prompt-input").value = `Buka dan cek halaman ${cur.url} dari VPS, lalu `;
   el("prompt-input").focus();
+});
+
+window.addEventListener("message", (ev) => {
+  if (!ev?.data || typeof ev.data !== "object") return;
+  if (ev.data.type === "openbot_send" && typeof ev.data.text === "string") {
+    el("prompt-input").value = ev.data.text;
+    el("prompt-input").focus();
+  } else if (ev.data.type === "openbot_ctx" && typeof ev.data.text === "string") {
+    const cur = el("prompt-input").value.trim();
+    el("prompt-input").value = ev.data.text ? `[Context: ${ev.data.text}]\n${cur}` : cur;
+  }
 });
 
 init();
