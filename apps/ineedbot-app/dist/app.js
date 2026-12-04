@@ -324,6 +324,15 @@ function renderActiveChatThread() {
   const ag = getActiveAgent();
   const th = getOrCreateThread(ag.id, false);
   currentSessionId = th.id;
+  const agentThreads = threads.filter((t) => t.agentId === ag.id);
+  const modeTxt = settings.mode === "cloud" ? "Cloud" : "Lokal";
+  const subLabel =
+    agentThreads.length > 1 && th.title && th.title !== "Chat Baru"
+      ? `${th.title.slice(0, 22)} · ${modeTxt}`
+      : agentThreads.length > 1
+        ? `${agentThreads.length} threads · ${modeTxt}`
+        : `Main chat · ${modeTxt}`;
+  if (el("chat-agent-sub")) el("chat-agent-sub").textContent = subLabel;
   const box = el("messages");
   box.innerHTML = "";
   activeBotBubble = null;
@@ -377,7 +386,11 @@ function renderAgentsTab() {
   });
 
   const cur = getActiveAgent();
+  renderAvatarInto(el("ag-avatar-preview"), cur.avatar);
   el("agent-workspace-badge").textContent = `Workspace ID: workspaces/${cur.id}/`;
+  const agThreadsCount = threads.filter((t) => t.agentId === cur.id).length;
+  el("ag-threads-summary").textContent = `${agThreadsCount} thread tersimpan`;
+  el("ag-browser-profile-badge").textContent = `Profile: browser_profile/${cur.id}`;
   el("ag-name").value = cur.name;
   el("ag-role").value = cur.role;
   el("ag-model").value = cur.model_override || "";
@@ -839,8 +852,93 @@ el("open-drawer-btn").addEventListener("click", () => el("drawer-overlay").class
 el("drawer-backdrop").addEventListener("click", () => el("drawer-overlay").classList.add("hidden"));
 el("open-settings-top").addEventListener("click", () => showScreen("settings"));
 el("drawer-settings-btn").addEventListener("click", () => showScreen("settings"));
-el("chat-back-btn").addEventListener("click", () => showScreen("threads"));
-el("chat-tools-btn").addEventListener("click", () => showScreen("control"));
+el("chat-back-btn").addEventListener("click", () => {
+  el("chat-thread-menu").classList.add("hidden");
+  showScreen("threads");
+});
+el("chat-browser-btn").addEventListener("click", () => {
+  el("chat-thread-menu").classList.add("hidden");
+  if (settings.mode === "cloud") browserMode = "vps";
+  renderBrowser();
+  showScreen("browser");
+});
+el("chat-tools-btn").addEventListener("click", () => {
+  el("chat-thread-menu").classList.add("hidden");
+  showScreen("control");
+});
+
+function renderChatThreadMenu() {
+  const ag = getActiveAgent();
+  const list = el("menu-thread-list");
+  list.innerHTML = "";
+  const agThreads = threads.filter((t) => t.agentId === ag.id);
+  const activeId = activeThreadByAgent[ag.id];
+  agThreads.forEach((th, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isAct = th.id === activeId;
+    btn.className = `thread-menu-item ${isAct ? "active" : ""}`;
+    const label = idx === 0 && th.title === "Chat Baru" ? "Main chat" : th.title || "Thread";
+    btn.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${label}</span><span>${isAct ? "✓" : ""}</span>`;
+    btn.addEventListener("click", () => {
+      activeThreadByAgent[ag.id] = th.id;
+      saveThreads();
+      el("chat-thread-menu").classList.add("hidden");
+      renderActiveChatThread();
+    });
+    list.appendChild(btn);
+  });
+}
+
+el("chat-agent-pill").addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  const menu = el("chat-thread-menu");
+  const willOpen = menu.classList.contains("hidden");
+  if (willOpen) renderChatThreadMenu();
+  menu.classList.toggle("hidden", !willOpen);
+});
+document.addEventListener("click", (ev) => {
+  const menu = el("chat-thread-menu");
+  if (!menu || menu.classList.contains("hidden")) return;
+  if (!menu.contains(ev.target) && !el("chat-agent-pill").contains(ev.target)) {
+    menu.classList.add("hidden");
+  }
+});
+el("menu-new-thread").addEventListener("click", () => {
+  const ag = getActiveAgent();
+  getOrCreateThread(ag.id, true);
+  el("chat-thread-menu").classList.add("hidden");
+  renderThreadsList();
+  renderActiveChatThread();
+  showToast(`Thread baru untuk ${ag.name}`);
+});
+el("menu-all-threads").addEventListener("click", () => {
+  el("chat-thread-menu").classList.add("hidden");
+  renderThreadsList();
+  showScreen("threads");
+});
+el("menu-agent-info").addEventListener("click", () => {
+  el("chat-thread-menu").classList.add("hidden");
+  renderAgentsTab();
+  showScreen("agents");
+});
+el("ag-open-files-btn").addEventListener("click", () => {
+  showScreen("control");
+  document.querySelector('#view-control .seg-btn[data-pane="files"]')?.click();
+});
+el("ag-open-threads-btn").addEventListener("click", () => {
+  renderThreadsList();
+  showScreen("threads");
+});
+el("ag-open-browser-btn").addEventListener("click", () => {
+  if (settings.mode === "cloud") browserMode = "vps";
+  renderBrowser();
+  showScreen("browser");
+});
+el("ag-open-schedule-btn").addEventListener("click", () => {
+  loadSchedules();
+  showScreen("schedule");
+});
 document.querySelectorAll(".back-home").forEach((b) => b.addEventListener("click", () => showScreen("threads")));
 
 document.querySelectorAll(".drawer-item").forEach((btn) => {
@@ -1586,6 +1684,10 @@ function normalizeUrl(raw) {
 }
 
 function renderBrowser() {
+  const ag = getActiveAgent();
+  if (el("browser-agent-badge")) {
+    el("browser-agent-badge").textContent = `${ag.name} · browser_profile/${ag.id}`;
+  }
   const st = getBrowserState();
   const strip = el("browser-tabs");
   strip.innerHTML = "";
