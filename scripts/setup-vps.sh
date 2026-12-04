@@ -22,7 +22,18 @@ echo "[1/4] Workspace: $WORKDIR"
 
 BIN_SRC="${INEEDBOT_BIN:-$(command -v ineedbot-node || echo "$PWD/target/release/ineedbot-node")}"
 if [ ! -x "$BIN_SRC" ]; then
-  echo "[2/4] Building ineedbot-node..."
+  if [ ! -f "$PWD/Cargo.toml" ]; then
+    SRC_DIR="$HOME/.local/share/ineedbot-src"
+    echo "[2/4] Repo belum ada di $PWD, mengambil source ke $SRC_DIR..."
+    if [ -d "$SRC_DIR/.git" ]; then
+      git -C "$SRC_DIR" pull --ff-only
+    else
+      git clone --depth 1 https://github.com/salsabila2507/ineedbot.git "$SRC_DIR"
+    fi
+    cd "$SRC_DIR"
+  else
+    echo "[2/4] Building ineedbot-node..."
+  fi
   cargo build -p ineedbot-node --release
   BIN_SRC="$PWD/target/release/ineedbot-node"
 fi
