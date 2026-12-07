@@ -1,5 +1,6 @@
 mod bridge;
 mod llm;
+mod protocol;
 mod store;
 mod workspace;
 
@@ -70,10 +71,11 @@ async fn main() {
     {
         let http_check = Client::new();
         let serve_url = ineed_serve_url.clone();
+        let serve_token = ineed_serve_token.clone();
         let wd = workdir.clone();
         tokio::spawn(async move {
-            let health = format!("{}/health", serve_url.trim_end_matches('/'));
-            if http_check.get(&health).send().await.is_err() {
+            // any answer means the process is up: a rejected token is still a running server
+            if !bridge::ineed_reachable(&http_check, &serve_url, serve_token.as_deref()).await {
                 let started = tokio::process::Command::new("ineed")
                     .arg("serve")
                     .current_dir(&wd)
@@ -322,8 +324,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     while let Some(Ok(msg)) = ws_rx.next().await {
         let Message::Text(raw) = msg else { continue };
-        let Ok(envelope) = serde_json::from_str::<ClientEnvelope>(&raw) else {
-            continue;
+        let envelope = match protocol::decode_client_message(&raw) {
+            Ok(envelope) => envelope,
+            Err(ev) => {
+                let _ = ev_tx.send(*ev).await;
+                continue;
+            }
         };
 
         match envelope {
