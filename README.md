@@ -109,6 +109,107 @@ Agar APK dapat terhubung dengan aman dari internet, bungkus `127.0.0.1:8787` den
 
 ---
 
+## Hand (lihat layar, klik, ketik)
+
+`ineedbot-node` bisa mengendalikan layar Android lewat `adb`: mengambil tangkapan
+layar, lalu menjalankan **satu aksi per langkah** (tap, swipe, type, key, scroll,
+wait) sampai agent mengirim `done`. Ini kerja node, bukan sekadar terminal.
+
+Prasyarat di server: `adb` terpasang dan perangkat muncul di `adb devices`
+(mis. `emulator-5554`). Nama binary dan serial bisa diatur lewat env:
+
+```bash
+INEEDBOT_ADB=/usr/bin/adb            # default: adb dari PATH
+INEEDBOT_ADB_SERIAL=emulator-5554    # default: perangkat pertama
+```
+
+### Endpoint HTTP (butuh token yang sama dengan `/health`)
+
+| Endpoint | Isi |
+| --- | --- |
+| `GET /screen` | `{ok, format:"png", width, height, bytes, image_b64}` dari `adb exec-out screencap -p`. Batas 8 MiB, timeout 20 detik. |
+| `POST /act` | Satu aksi JSON: `{"type":"tap","x":170,"y":420}`, `{"type":"swipe","x1":..,"y1":..,"x2":..,"y2":..}`, `{"type":"type","text":"halo","target":"kotak pencarian","x":540,"y":700}`, `{"type":"key","key":"KEYCODE_HOME"}`, `{"type":"scroll","dy":-600}`, `{"type":"wait","ms":800}`. Timeout 15 detik per aksi. |
+
+```bash
+TOKEN=inb_xxx
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/screen | head -c 200
+curl -s -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"type":"tap","x":170,"y":420}' http://127.0.0.1:8787/act
+```
+
+Aksi di luar ukuran layar ditolak (`400`) tanpa pernah dikirim ke perangkat.
+Teks lebih dari 4000 karakter ditolak (`400`, bukan `502`), karena argumen adb
+sepanjang itu gagal sebagai "argument list too long" dan tidak boleh terlihat
+seperti perangkat yang mati.
+
+Mengetik tidak langsung mengirim teks. Kalau aksi membawa `x`/`y`, node mengetuk
+titik itu dulu, lalu menunggu sampai `dumpsys input_method` melaporkan kolom yang
+siap menerima teks (maksimal 1500 ms, berhenti begitu siap, dengan jeda pendek
+120 ms hanya sebagai cadangan). Setelah mengirim, node membaca nilai kolom yang
+fokus lewat `uiautomator dump` dan membandingkannya dengan teks yang dikirim; kalau
+tidak cocok (gejala klasik: huruf pertama hilang karena IME belum siap) ia
+menghapus sisa yang masuk dan mengulang sekali. Bila tetap tidak utuh, aksi
+dilaporkan sebagai penolakan dengan jumlah karakter dikirim vs terbaca, bukan
+diam. Aksi selain `type` tidak menunggu apa pun.
+
+Mengetik kredensial (kolom bertanda password/OTP, `sensitive:true`, atau teks
+yang memuat secret dari Vault) ditolak (`403`) kecuali disetujui dengan
+`?approved=true`. **Persetujuan datang dari UI di ponsel**, sekali pakai per
+aksi: satu `?approved=1` (atau `"approved":true` pada satu envelope `hand`)
+hanya membuka **satu** aksi `type` sensitif, bukan seluruh run. Node tidak
+pernah menyimpulkan persetujuan dari jawaban model.
+
+### Loop agent lewat WebSocket
+
+```json
+{"type":"hand","session_id":"hand-1","goal":"buka Pengaturan lalu About",
+ "max_steps":20,"screenshot_every":1,
+ "byok":{"provider":"custom_open_ai","api_key":"...","model":"gpt-4o-mini",
+         "base_url":"https://api.openai.com/v1"},
+ "approved":false}
+```
+
+Alurnya: tangkapan layar → model visual diminta memilih **satu** aksi JSON →
+aksi dijalankan → ulangi sampai `done` atau `max_steps`. Event yang kembali:
+`started`, `frame` (`image_b64`, `width`, `height`), `step` (`step`, `action`,
+`note`), lalu `done` (berisi daftar aksi) atau `error`. Model **wajib** membalas
+JSON aksi; jawaban berupa prosa langsung menghentikan run dengan pesan jelas,
+bukan ditebak.
+
+Jawaban model harus **tepat satu objek JSON**, atau tepat satu blok berpagar
+` ```json `. Objek yang hanya disebut di dalam prosa tidak dijalankan, dua objek
+dalam satu jawaban ditolak ("2 objek JSON"), dan array ditolak; semua dengan
+pesan yang menyebut sebabnya.
+
+Pengaman: batas langkah (`max_steps`, maksimum 50), timeout per aksi (15 dtk),
+per tangkapan layar (20 dtk) dan per panggilan model (75 dtk), tangkapan layar
+dibatasi 8 MiB **saat dibaca** (adb langsung dibunuh kalau melewati batas),
+koordinat dicek terhadap ukuran layar, kredensial butuh persetujuan sekali
+pakai, dan semua aksi tercatat di `.ineedbot_state/hand_audit.jsonl` (teks yang
+diketik dan kutipan jawaban model tidak pernah ditulis, hanya panjangnya).
+
+Loop juga terikat pada soket: kalau aplikasi menutup `/ws`, langkah berikutnya
+tidak dijalankan dan tidak ada aksi lagi yang sampai ke perangkat.
+
+### Uji tanpa perangkat Android
+
+```bash
+cargo test -p ineedbot-node          # unit test guard, parser aksi, loop
+node scripts/probe-hand.mjs  # end-to-end: node asli + adb palsu + model palsu
+```
+
+Skrip probe memakai `scripts/fixtures/fake-adb.sh` yang mencatat setiap perintah
+adb, lalu menyimpan frame yang diterima sebagai PNG di `~/.capy/work/hand-proof`.
+Untuk mencoba dengan perangkat sungguhan:
+
+```bash
+node scripts/demo-hand.mjs --node http://127.0.0.1:8787 --token inb_xxx \
+  --goal "buka aplikasi Pengaturan dan buka menu About" \
+  --base-url "$ROUTER_BASE_URL" --api-key "$ROUTER_API_KEY" --model "$ROUTER_MODEL"
+```
+
+---
+
 ## Cara Pakai di APK Android
 
 ### Koneksi Mode Cloud (VPS)

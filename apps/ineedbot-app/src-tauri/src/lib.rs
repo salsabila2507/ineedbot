@@ -553,6 +553,54 @@ async fn send_prompt(
     }
 }
 
+/// Hand (mode Cloud): agent melihat layar perangkat lewat `ineedbot-node` lalu
+/// menekan/mengetik satu aksi per langkah. Event `hand_step` dan `hand_frame`
+/// dialirkan lewat kanal `agent-event` yang sama dengan chat.
+#[tauri::command]
+async fn start_hand(
+    app: AppHandle,
+    session_id: String,
+    goal: String,
+    max_steps: Option<u32>,
+    screenshot_every: Option<u32>,
+    approved: bool,
+    settings: AppSettings,
+) -> Result<(), String> {
+    let cloud = active_cloud(&settings)
+        .ok_or_else(|| "Hand butuh profil Cloud (ineedbot-node) yang aktif".to_string())?
+        .clone();
+    let ws_url = to_ws_url(&cloud.endpoint, &cloud.token);
+    let (mut ws, _) = connect_async(&ws_url)
+        .await
+        .map_err(|e| format!("Gagal konek ke Cloud WebSocket: {e}"))?;
+
+    let req = ClientEnvelope::Hand {
+        session_id,
+        goal,
+        max_steps: max_steps.unwrap_or(20),
+        screenshot_every: screenshot_every.unwrap_or(1),
+        byok: settings.byok,
+        approved,
+    };
+    let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    ws.send(Message::Text(payload))
+        .await
+        .map_err(|e| format!("Gagal mengirim perintah hand: {e}"))?;
+
+    while let Some(msg) = ws.next().await {
+        let Ok(Message::Text(raw)) = msg else { continue };
+        let Ok(ev) = serde_json::from_str::<AgentEvent>(&raw) else {
+            continue;
+        };
+        let is_terminal = matches!(ev, AgentEvent::Done { .. } | AgentEvent::Error { .. });
+        let _ = app.emit("agent-event", &ev);
+        if is_terminal {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn run_cloud_task(
     app: AppHandle,
     session_id: String,
@@ -982,6 +1030,7 @@ pub fn run() {
             list_cloud_skills,
             fetch_cloud_browser,
             send_prompt,
+            start_hand,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ineedbot");
