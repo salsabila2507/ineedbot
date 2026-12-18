@@ -8,17 +8,32 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ineedbot_core::VaultEntry;
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::OpenOptions,
+    io::Write,
     path::Path,
+    process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{process::Command, sync::Mutex};
+use tokio::{io::AsyncReadExt, process::Command, sync::Mutex};
 
-/// Hard cap on one screenshot, so a broken device cannot fill memory.
+/// Hard cap on one screenshot, so a broken device cannot fill memory. It is
+/// enforced while reading: the reader stops (and the adb process is killed) as
+/// soon as the next chunk would pass it.
 pub const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
+const SCREENSHOT_CHUNK: usize = 64 * 1024;
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_WAIT_MS: u64 = 5_000;
 const MAX_SWIPE_MS: u32 = 3_000;
+/// The longest text one `type` action may carry. Longer text is rejected before
+/// adb runs, because a huge argument fails as `E2BIG` and would look like a dead
+/// device rather than a bad action.
+pub const MAX_TYPE_CHARS: usize = 4_000;
+const AUDIT_MAX_BYTES: u64 = 512_000;
+const AUDIT_KEEP_BYTES: usize = 256_000;
+/// Serialises the audit write and the trim that follows it, so two runs writing
+/// at the same time cannot drop each other's lines.
+static AUDIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const CREDENTIAL_TARGET_HINTS: [&str; 8] = [
     "password",
@@ -214,6 +229,27 @@ impl AdbDevice {
         }
     }
 
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.adb);
+        if let Some(serial) = &self.serial {
+            cmd.arg("-s").arg(serial);
+        }
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    async fn spawn(&self, args: &[&str]) -> Result<tokio::process::Child, DeviceError> {
+        self.command().args(args).spawn().map_err(|e| {
+            DeviceError::Adb(format!(
+                "adb tidak bisa dijalankan ({}): {e}",
+                self.adb
+            ))
+        })
+    }
+
     async fn run(
         &self,
         args: &[&str],
@@ -238,9 +274,9 @@ impl AdbDevice {
         }
     }
 
-    fn adb_error(&self, what: &str, out: &std::process::Output) -> DeviceError {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
+    fn adb_error(&self, what: &str, stderr: &[u8], stdout: &[u8]) -> DeviceError {
+        let stderr = String::from_utf8_lossy(stderr);
+        let stdout = String::from_utf8_lossy(stdout);
         let detail = if stderr.trim().is_empty() {
             stdout
         } else {
@@ -261,26 +297,101 @@ impl AdbDevice {
         DeviceError::Adb(format!("{what} gagal: {detail}"))
     }
 
+    /// One screenshot, bounded in size and in time. The outer timeout is the hard
+    /// stop: it also covers waiting for the pipes to close, which a stray adb
+    /// child could otherwise hold forever.
     pub async fn screenshot(&self) -> Result<Screen, DeviceError> {
-        let out = self
-            .run(&["exec-out", "screencap", "-p"], SCREENSHOT_TIMEOUT)
-            .await?;
-        if !out.status.success() {
-            return Err(self.adb_error("screencap", &out));
+        let hard_stop = SCREENSHOT_TIMEOUT + Duration::from_secs(2);
+        match tokio::time::timeout(hard_stop, self.screencap()).await {
+            Ok(result) => result,
+            Err(_) => Err(DeviceError::Adb(format!(
+                "adb tidak menjawab dalam {} detik",
+                SCREENSHOT_TIMEOUT.as_secs()
+            ))),
         }
-        if out.stdout.len() > MAX_SCREENSHOT_BYTES {
-            return Err(DeviceError::Adb(format!(
-                "tangkapan layar terlalu besar ({} byte, batas {})",
-                out.stdout.len(),
-                MAX_SCREENSHOT_BYTES
-            )));
+    }
+
+    async fn screencap(&self) -> Result<Screen, DeviceError> {
+        let mut child = self.spawn(&["exec-out", "screencap", "-p"]).await?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| DeviceError::Adb("screencap tanpa stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| DeviceError::Adb("screencap tanpa stderr".into()))?;
+
+        // stderr stays small in practice; read it aside so a chatty adb cannot
+        // block the child while we are reading stdout.
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut buf).await;
+            buf
+        });
+
+        let mut png = Vec::new();
+        let mut chunk = vec![0u8; SCREENSHOT_CHUNK];
+        let collect = async {
+            loop {
+                let read = stdout
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| DeviceError::Adb(format!("screencap gagal dibaca: {e}")))?;
+                if read == 0 {
+                    return Ok(());
+                }
+                if png.len() + read > MAX_SCREENSHOT_BYTES {
+                    return Err(DeviceError::Adb(format!(
+                        "tangkapan layar melebihi batas {MAX_SCREENSHOT_BYTES} byte"
+                    )));
+                }
+                png.extend_from_slice(&chunk[..read]);
+            }
+        };
+        let read_result = match tokio::time::timeout(SCREENSHOT_TIMEOUT, collect).await {
+            Ok(result) => result,
+            Err(_) => Err(DeviceError::Adb(format!(
+                "adb tidak menjawab dalam {} detik",
+                SCREENSHOT_TIMEOUT.as_secs()
+            ))),
+        };
+
+        // Nothing may outlive the call: kill on any failure (cap or timeout), and
+        // reap on success so the exit status is honest.
+        let status = match read_result {
+            Ok(()) => match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(Ok(status)) => Some(status),
+                _ => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    None
+                }
+            },
+            Err(err) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        };
+        let stderr = drain(stderr_task).await;
+
+        match status {
+            Some(status) if status.success() => {}
+            Some(_) => return Err(self.adb_error("screencap", &stderr, &png)),
+            None => {
+                return Err(DeviceError::Adb(
+                    "screencap tidak selesai; perangkat tidak mengirim hasil".into(),
+                ))
+            }
         }
-        if out.stdout.is_empty() {
+
+        if png.is_empty() {
             return Err(DeviceError::Adb(
                 "screencap tidak mengembalikan data apa pun".to_string(),
             ));
         }
-        let png = normalize_png(out.stdout);
+        let png = normalize_png(png);
         let (width, height) = png_dimensions(&png).ok_or_else(|| {
             DeviceError::Adb("screencap tidak mengembalikan PNG yang valid".into())
         })?;
@@ -325,7 +436,7 @@ impl AdbDevice {
         full.extend_from_slice(args);
         let out = self.run(&full, ACTION_TIMEOUT).await?;
         if !out.status.success() {
-            return Err(self.adb_error("input", &out));
+            return Err(self.adb_error("input", &out.stderr, &out.stdout));
         }
         Ok(())
     }
@@ -364,9 +475,15 @@ impl AdbDevice {
                 if text.trim().is_empty() {
                     return Err(DeviceError::Rejected("teks yang diketik kosong".into()));
                 }
+                let chars = text.chars().count();
+                if chars > MAX_TYPE_CHARS {
+                    return Err(DeviceError::Rejected(format!(
+                        "teks {chars} karakter melebihi batas {MAX_TYPE_CHARS}"
+                    )));
+                }
                 let escaped = adb_text_arg(text);
                 self.input(&["text", &escaped]).await?;
-                Ok(format!("mengetik {} karakter", text.chars().count()))
+                Ok(format!("mengetik {chars} karakter"))
             }
             Action::Key { key } => {
                 let key = key.trim();
@@ -392,19 +509,23 @@ impl AdbDevice {
                     .screen_size()
                     .await
                     .ok_or_else(|| DeviceError::Adb("ukuran layar tidak diketahui".into()))?;
-                let cx = w / 2;
-                let cy = h / 2;
-                let max_dy = (h / 2) as i32;
-                let max_dx = (w / 2) as i32;
                 if *dy == 0 && *dx == 0 {
                     return Err(DeviceError::Rejected("scroll tanpa arah".into()));
                 }
-                let dy = (*dy).clamp(-max_dy, max_dy);
-                let dx = (*dx).clamp(-max_dx, max_dx);
-                let x1 = (cx as i32 - dx / 2).clamp(0, max_dx) as u32;
-                let y1 = (cy as i32 - dy / 2).clamp(0, max_dy * 2) as u32;
-                let x2 = (cx as i32 + dx / 2).clamp(0, max_dx) as u32;
-                let y2 = (cy as i32 + dy / 2).clamp(0, max_dy * 2) as u32;
+                let (w, h) = (w.max(2) as i32, h.max(2) as i32);
+                let (cx, cy) = (w / 2, h / 2);
+                // A gesture of `shift` pixels is drawn around the centre, so both
+                // ends stay on screen only up to twice the distance from centre to
+                // the nearer edge. Nothing is cut in half: the axis keeps its
+                // requested travel up to the real screen edge.
+                let max_shift_x = 2 * cx.min(w - 1 - cx);
+                let max_shift_y = 2 * cy.min(h - 1 - cy);
+                let shift_x = (*dx).clamp(-max_shift_x, max_shift_x);
+                let shift_y = (*dy).clamp(-max_shift_y, max_shift_y);
+                let x1 = (cx - shift_x / 2).clamp(0, w - 1);
+                let y1 = (cy - shift_y / 2).clamp(0, h - 1);
+                let x2 = (cx + shift_x / 2).clamp(0, w - 1);
+                let y2 = (cy + shift_y / 2).clamp(0, h - 1);
                 self.input(&[
                     "swipe",
                     &x1.to_string(),
@@ -414,7 +535,7 @@ impl AdbDevice {
                     "300",
                 ])
                 .await?;
-                Ok(format!("scroll {dx},{dy}"))
+                Ok(format!("scroll {shift_x},{shift_y}"))
             }
             Action::Wait { ms } => {
                 tokio::time::sleep(Duration::from_millis((*ms).min(MAX_WAIT_MS))).await;
@@ -439,14 +560,27 @@ impl AdbDevice {
     }
 }
 
-/// `input text` wants `%s` for a space and a shell-quoted argument for the rest.
+/// A killed adb can leave a grandchild holding its stderr pipe, so the drain is
+/// bounded too: a stuck pipe must never outlive the call that started it.
+async fn drain(task: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
+    match tokio::time::timeout(Duration::from_secs(1), task).await {
+        Ok(Ok(buf)) => buf,
+        _ => Vec::new(),
+    }
+}
+
+/// `adb shell` joins its arguments with spaces and hands the result to the
+/// device shell, so every word that reaches it is quoted here, once.
+///
+/// `input` reads `%` + `s` as a space and leaves every other `%` alone (see
+/// `InputShellCommand.sendText`), so a literal `%` is passed through unchanged:
+/// doubling it would type `%%` on the device.
 pub fn adb_text_arg(text: &str) -> String {
     let mut out = String::from("'");
     for ch in text.chars() {
         match ch {
             ' ' => out.push_str("%s"),
             '\'' => out.push_str("'\\''"),
-            '%' => out.push_str("%%"),
             c => out.push(c),
         }
     }
@@ -525,15 +659,47 @@ pub fn append_audit(workdir: &Path, record: &serde_json::Value) {
     let dir = workdir.join(".ineedbot_state");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("hand_audit.jsonl");
-    let line = serde_json::to_string(record).unwrap_or_default();
-    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
-    existing.push_str(&line);
-    existing.push('\n');
-    if existing.len() > 512_000 {
-        let cut = existing.len() - 256_000;
-        existing = existing[cut..].to_string();
+    let mut line = serde_json::to_string(record).unwrap_or_default();
+    line.push('\n');
+    let _guard = AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
     }
-    let _ = std::fs::write(path, existing);
+    trim_audit(&path);
+}
+
+/// Keeps the audit under its cap without touching anything else: the file is
+/// only rewritten once it passes `AUDIT_MAX_BYTES`, and the cut always lands on
+/// a line start, never inside a multi-byte character.
+fn trim_audit(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= AUDIT_MAX_BYTES {
+        return;
+    }
+    let Ok(existing) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let keep = existing.len().saturating_sub(AUDIT_KEEP_BYTES);
+    let start = line_start_from(&existing, keep);
+    let tmp = path.with_extension("jsonl.tmp");
+    if std::fs::write(&tmp, &existing[start..]).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// First line start at or after `at`, moved off any byte that is not a character
+/// boundary.
+fn line_start_from(text: &str, at: usize) -> usize {
+    let mut i = at.min(text.len());
+    while i < text.len() && !text.is_char_boundary(i) {
+        i += 1;
+    }
+    match text[i..].find('\n') {
+        Some(pos) => i + pos + 1,
+        None => i,
+    }
 }
 
 #[cfg(test)]
@@ -654,16 +820,270 @@ mod tests {
         assert_eq!(adb_text_arg("buka pengaturan"), "'buka%spengaturan'");
         assert_eq!(adb_text_arg("it's fine"), "'it'\\''s%sfine'");
         assert_eq!(adb_text_arg("a;rm -rf /"), "'a;rm%s-rf%s/'");
-        assert_eq!(adb_text_arg("100%"), "'100%%'");
+        assert_eq!(adb_text_arg("100%"), "'100%'");
+        assert_eq!(adb_text_arg(" --version"), "'%s--version'");
+    }
+
+    #[cfg(unix)]
+    struct FakeAdb {
+        dir: std::path::PathBuf,
+        log: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeAdb {
+        /// A stand-in `adb` that records every call and then runs `body`.
+        fn with_body(body: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ineedbot-adb-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("adb.log");
+            let script = dir.join("adb.sh");
+            let text = format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{}'\n{}",
+                log.display(),
+                body
+            );
+            std::fs::write(&script, text).unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+            Self { dir, log }
+        }
+
+        fn with_screen_size() -> Self {
+            Self::with_body(
+                "case \"$*\" in\n  *'wm size'*) printf 'Physical size: 1080x2400\\n' ;;\nesac\n",
+            )
+        }
+
+        fn device(&self) -> AdbDevice {
+            AdbDevice::with_binary(self.dir.join("adb.sh").display().to_string(), None)
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeAdb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn typed_text_reaches_adb_as_one_quoted_argument() {
+        let fake = FakeAdb::with_screen_size();
+        let text = "it's; rm -rf / $(reboot)";
+        fake.device()
+            .execute(&Action::Type {
+                text: text.into(),
+                target: None,
+                sensitive: false,
+            })
+            .await
+            .expect("type must run");
+        assert_eq!(
+            fake.calls(),
+            vec!["shell input text 'it'\\''s;%srm%s-rf%s/%s$(reboot)'".to_string()],
+            "the whole text must stay a single, quoted argument"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_percent_sign_is_passed_through_once() {
+        let fake = FakeAdb::with_screen_size();
+        fake.device()
+            .execute(&Action::Type {
+                text: "diskon 100%".into(),
+                target: None,
+                sensitive: false,
+            })
+            .await
+            .expect("type must run");
+        assert_eq!(
+            fake.calls(),
+            vec!["shell input text 'diskon%s100%'".to_string()],
+            "input replaces %s with a space and leaves a lone % alone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scroll_travels_the_requested_distance_across_the_screen() {
+        let fake = FakeAdb::with_screen_size();
+        let device = fake.device();
+
+        device
+            .execute(&Action::Scroll { dx: 800, dy: 0 })
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.calls().last().unwrap(),
+            "shell input swipe 140 1200 940 1200 300",
+            "dx=800 must move 800 px across the middle, not 270 px in the left half"
+        );
+
+        device
+            .execute(&Action::Scroll { dx: 0, dy: 1000 })
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.calls().last().unwrap(),
+            "shell input swipe 540 700 540 1700 300"
+        );
+
+        // An oversized request stops at the screen edge instead of leaving it.
+        device
+            .execute(&Action::Scroll { dx: 0, dy: 5000 })
+            .await
+            .unwrap();
+        let last = fake.calls().last().unwrap().clone();
+        let points: Vec<i32> = last
+            .split(' ')
+            .filter_map(|part| part.parse::<i32>().ok())
+            .collect();
+        assert!(
+            points[0] >= 0 && points[1] >= 0 && points[2] < 1080 && points[3] < 2400,
+            "{last}"
+        );
+        assert!(points[3] > points[1], "a positive dy must move down: {last}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_longer_than_the_cap_is_rejected_without_running_adb() {
+        let fake = FakeAdb::with_screen_size();
+        let err = fake
+            .device()
+            .execute(&Action::Type {
+                text: "a".repeat(MAX_TYPE_CHARS + 1),
+                target: None,
+                sensitive: false,
+            })
+            .await
+            .expect_err("must be rejected");
+        assert!(!err.is_fatal(), "{}", err.message());
+        assert!(err.message().contains("melebihi batas"), "{}", err.message());
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn key_names_are_validated_before_adb_runs() {
+        let fake = FakeAdb::with_screen_size();
+        let device = fake.device();
+        let err = device
+            .execute(&Action::Key {
+                key: "KEYCODE_HOME; reboot".into(),
+            })
+            .await
+            .expect_err("must be rejected");
+        assert!(
+            err.message().contains("nama tombol tidak dikenal"),
+            "{}",
+            err.message()
+        );
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+
+        device
+            .execute(&Action::Key {
+                key: "KEYCODE_HOME".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.calls().last().unwrap(),
+            "shell input keyevent KEYCODE_HOME"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_screenshot_stops_at_the_cap_and_kills_adb() {
+        let fake = FakeAdb::with_body(
+            "case \"$*\" in\n\
+             *exec-out*)\n\
+             \x20 i=0\n\
+             \x20 while [ $i -lt 400 ]; do\n\
+             \x20   head -c 262144 /dev/zero\n\
+             \x20   i=$((i+1))\n\
+             \x20   printf '%s\\n' \"$i\" > \"$(dirname \"$0\")/chunks\"\n\
+             \x20   sleep 0.01\n\
+             \x20 done ;;\n\
+             esac\n",
+        );
+        let started = std::time::Instant::now();
+        let err = fake.device().screenshot().await.expect_err("must be capped");
+        assert!(err.is_fatal());
+        assert!(
+            err.message().contains("melebihi batas"),
+            "{}",
+            err.message()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the cap must bite long before the producer finishes: {:?}",
+            started.elapsed()
+        );
+
+        let chunk_file = fake.dir.join("chunks");
+        let seen = std::fs::read_to_string(&chunk_file).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let later = std::fs::read_to_string(&chunk_file).unwrap();
+        assert_eq!(seen, later, "adb was not killed after the cap");
+        let chunks: u32 = seen.trim().parse().unwrap();
+        assert!(chunks < 400, "read the whole 100 MB stream: {chunks} chunks");
     }
 
     #[test]
-    fn key_names_are_validated() {
-        // validation happens inside execute(), which needs a device; check the rule shape
-        let ok = "KEYCODE_HOME".strip_prefix("KEYCODE_").unwrap();
-        assert!(ok.chars().all(|c| c.is_ascii_uppercase() || c == '_'));
-        let bad = "KEYCODE_HOME; reboot".strip_prefix("KEYCODE_").unwrap();
-        assert!(!bad.chars().all(|c| c.is_ascii_uppercase() || c == '_'));
+    fn the_audit_cut_never_splits_a_character_or_a_line() {
+        let block = format!("{}{}\n", "x".repeat(40), "🔑 kata sandi");
+        let text = block.repeat(80);
+        for at in 0..text.len() {
+            let start = line_start_from(&text, at);
+            assert!(
+                text.is_char_boundary(start),
+                "offset {at} landed inside a character"
+            );
+            assert!(
+                start == text.len() || text[..start].ends_with('\n'),
+                "offset {at} did not land on a line start"
+            );
+            assert!(start >= at);
+        }
+    }
+
+    #[test]
+    fn concurrent_audit_writes_do_not_lose_lines() {
+        let dir = std::env::temp_dir().join(format!("ineedbot-audit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut writers = Vec::new();
+        for worker in 0..4 {
+            let dir = dir.clone();
+            writers.push(std::thread::spawn(move || {
+                for step in 0..50u32 {
+                    let record =
+                        audit_record(&format!("t{worker}"), step, &Action::Wait { ms: 0 }, "ok", "tap");
+                    append_audit(&dir, &record);
+                }
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let raw =
+            std::fs::read_to_string(dir.join(".ineedbot_state").join("hand_audit.jsonl")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(raw.lines().count(), 200, "concurrent writes lost lines");
     }
 
     #[tokio::test]

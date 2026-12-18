@@ -138,7 +138,16 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
 ```
 
 Aksi di luar ukuran layar ditolak (`400`) tanpa pernah dikirim ke perangkat.
-Mengetik kredensial ditolak (`403`) kecuali disetujui dengan `?approved=true`.
+Teks lebih dari 4000 karakter ditolak (`400`, bukan `502`), karena argumen adb
+sepanjang itu gagal sebagai "argument list too long" dan tidak boleh terlihat
+seperti perangkat yang mati.
+
+Mengetik kredensial (kolom bertanda password/OTP, `sensitive:true`, atau teks
+yang memuat secret dari Vault) ditolak (`403`) kecuali disetujui dengan
+`?approved=true`. **Persetujuan datang dari UI di ponsel**, sekali pakai per
+aksi: satu `?approved=1` (atau `"approved":true` pada satu envelope `hand`)
+hanya membuka **satu** aksi `type` sensitif, bukan seluruh run. Node tidak
+pernah menyimpulkan persetujuan dari jawaban model.
 
 ### Loop agent lewat WebSocket
 
@@ -157,10 +166,20 @@ aksi dijalankan → ulangi sampai `done` atau `max_steps`. Event yang kembali:
 JSON aksi; jawaban berupa prosa langsung menghentikan run dengan pesan jelas,
 bukan ditebak.
 
-Pengaman: batas langkah (`max_steps`, maksimum 50), timeout per aksi dan per
-tangkapan layar, ukuran tangkapan layar dibatasi, koordinat dicek terhadap
-ukuran layar, kredensial butuh persetujuan, dan semua aksi tercatat di
-`.ineedbot_state/hand_audit.jsonl` (teks yang diketik tidak pernah ditulis).
+Jawaban model harus **tepat satu objek JSON**, atau tepat satu blok berpagar
+` ```json `. Objek yang hanya disebut di dalam prosa tidak dijalankan, dua objek
+dalam satu jawaban ditolak ("2 objek JSON"), dan array ditolak; semua dengan
+pesan yang menyebut sebabnya.
+
+Pengaman: batas langkah (`max_steps`, maksimum 50), timeout per aksi (15 dtk),
+per tangkapan layar (20 dtk) dan per panggilan model (75 dtk), tangkapan layar
+dibatasi 8 MiB **saat dibaca** (adb langsung dibunuh kalau melewati batas),
+koordinat dicek terhadap ukuran layar, kredensial butuh persetujuan sekali
+pakai, dan semua aksi tercatat di `.ineedbot_state/hand_audit.jsonl` (teks yang
+diketik dan kutipan jawaban model tidak pernah ditulis, hanya panjangnya).
+
+Loop juga terikat pada soket: kalau aplikasi menutup `/ws`, langkah berikutnya
+tidak dijalankan dan tidak ada aksi lagi yang sampai ke perangkat.
 
 ### Uji tanpa perangkat Android
 

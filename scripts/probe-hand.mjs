@@ -38,6 +38,7 @@ fs.mkdirSync(outDir, { recursive: true });
 
 // ---------- fake vision model ----------
 const queues = new Map(); // goal -> scripted answers
+const delays = new Map(); // goal -> ms to wait before answering
 const modelCalls = [];
 let modelPort = 0;
 
@@ -69,8 +70,13 @@ const modelServer = http.createServer((req, res) => {
     });
     const queue = queues.get(goal) ?? [];
     const answer = queue.length ? queue.shift() : JSON.stringify({ type: "done" });
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: answer } }] }));
+    const reply = () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: answer } }] }));
+    };
+    const delay = delays.get(goal) ?? 0;
+    if (delay > 0) setTimeout(reply, delay);
+    else reply();
   });
 });
 
@@ -131,7 +137,7 @@ function adbCalls(logPath) {
     .filter((l) => l.trim().length > 0);
 }
 
-function runHand({ port, goal, maxSteps = 6, screenshotEvery = 1, approved = false }) {
+function runHand({ port, goal, maxSteps = 6, screenshotEvery = 1, approved = false, closeAfterMs = 0 }) {
   return new Promise((resolve) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${TOKEN}`);
     const events = [];
@@ -140,12 +146,16 @@ function runHand({ port, goal, maxSteps = 6, screenshotEvery = 1, approved = fal
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(closer);
       try {
         ws.close();
       } catch {}
       resolve({ events, timedOut });
     };
     const timer = setTimeout(() => finish(true), 90_000);
+    // Simulates the app going away mid-run: the socket closes while the loop is
+    // still working, and nothing may reach the device afterwards.
+    const closer = closeAfterMs > 0 ? setTimeout(() => finish(false), closeAfterMs) : null;
     ws.onopen = () =>
       ws.send(
         JSON.stringify({
@@ -226,6 +236,36 @@ async function main() {
   const bad = await post({ type: "double_click", x: 1, y: 1 });
   check("POST /act unknown action is 400", bad.status === 400, `status ${bad.status}`);
 
+  // Typed text stays one quoted argument: adb shell must not see a new command.
+  const injected = await post({ type: "type", text: "it's; rm -rf / $(reboot)", target: "kotak pencarian" });
+  const injectedLine = adbCalls(adbLog).filter((l) => l.includes("input text")).at(-1) ?? "";
+  check(
+    "typed text reaches adb as one quoted argument",
+    injected.status === 200 && injectedLine.endsWith("input text 'it'\\''s;%srm%s-rf%s/%s$(reboot)'"),
+    injectedLine
+  );
+
+  await post({ type: "type", text: "diskon 100%", target: "kotak pencarian" });
+  const percentLine = adbCalls(adbLog).filter((l) => l.includes("input text")).at(-1) ?? "";
+  check("a literal % is not doubled", percentLine.endsWith("input text 'diskon%s100%'"), percentLine);
+
+  // scroll must travel the requested distance across the middle of the screen.
+  const scrolled = await post({ type: "scroll", dx: 800, dy: 0 });
+  const scrollLine = adbCalls(adbLog).filter((l) => l.includes("input swipe")).at(-1) ?? "";
+  check(
+    "scroll dx=800 travels 800 px across the screen",
+    scrolled.status === 200 && scrollLine.endsWith("input swipe 140 1200 940 1200 300"),
+    scrollLine
+  );
+
+  const longText = await post({ type: "type", text: "a".repeat(4001), target: "kotak pencarian" });
+  const longBody = await longText.json();
+  check(
+    "text over 4000 chars is rejected as a bad action, not as a dead device",
+    longText.status === 400 && /melebihi batas/.test(longBody.error ?? ""),
+    `${longText.status} ${longBody.error ?? ""}`
+  );
+
   const typeCreds = await post({ type: "type", text: "hunter2", target: "Password" });
   const credsBody = await typeCreds.json();
   check("POST /act typing a password is 403 without approval", typeCreds.status === 403, JSON.stringify(credsBody));
@@ -280,8 +320,66 @@ async function main() {
   const noJsonRun = await runHand({ port: node.port, goal: goalNoJson, maxSteps: 5 });
   const noJsonError = noJsonRun.events.find((e) => e.type === "error")?.text ?? "";
   check("non-JSON answer stops the run with an error", noJsonRun.events.at(-1)?.type === "error", noJsonError);
-  check("the error names the invalid model answer", noJsonError.includes("tidak mengembalikan JSON aksi yang valid"), "");
+  check("the error names the invalid model answer", noJsonError.includes("tidak mengembalikan satu objek JSON aksi yang valid"), "");
   check("no action ran after the invalid answer", adbCalls(adbLog).filter((l) => l.includes("shell input")).length === 0);
+
+  // --- failure: an action the model merely describes must not run ---
+  resetAdbFixture(node.workdir);
+  const goalQuoted = "aksi yang cuma disebut di prosa";
+  queues.set(goalQuoted, ['Saya tidak akan menekan {"type":"tap","x":999,"y":888} di situ.']);
+  const quotedRun = await runHand({ port: node.port, goal: goalQuoted, maxSteps: 3 });
+  check(
+    "an action quoted in prose is refused, not executed",
+    quotedRun.events.at(-1)?.type === "error" &&
+      !adbCalls(adbLog).some((l) => l.includes("input tap 999")),
+    String(quotedRun.events.at(-1)?.text).slice(0, 160)
+  );
+  const quotedAudit = fs.existsSync(auditFile) ? fs.readFileSync(auditFile, "utf8") : "";
+  check(
+    "the audit keeps only the length of a bad answer",
+    quotedAudit.includes("karakter tidak bisa diparse") && !quotedAudit.includes("tidak akan menekan"),
+    quotedAudit.trim().split("\n").at(-1) ?? ""
+  );
+
+  // --- failure: two actions in one answer ---
+  resetAdbFixture(node.workdir);
+  const goalTwo = "dua aksi sekaligus";
+  queues.set(goalTwo, [
+    '{"action":{"type":"tap","x":11,"y":11}}\n{"action":{"type":"tap","x":22,"y":22}}',
+  ]);
+  const twoRun = await runHand({ port: node.port, goal: goalTwo, maxSteps: 3 });
+  check(
+    "two actions in one answer are rejected with a clear message",
+    twoRun.events.at(-1)?.type === "error" &&
+      /2 objek JSON/.test(String(twoRun.events.at(-1)?.text)) &&
+      !adbCalls(adbLog).some((l) => l.includes("input tap 22")),
+    String(twoRun.events.at(-1)?.text).slice(0, 160)
+  );
+
+  // --- the client closing its socket stops the loop ---
+  resetAdbFixture(node.workdir);
+  const goalDisconnect = "klien putus di tengah jalan";
+  queues.set(
+    goalDisconnect,
+    Array.from({ length: 60 }, (_, i) => JSON.stringify({ action: { type: "tap", x: 10 + i, y: 10 } }))
+  );
+  delays.set(goalDisconnect, 200);
+  const discRun = await runHand({
+    port: node.port,
+    goal: goalDisconnect,
+    maxSteps: 50,
+    screenshotEvery: 4,
+    closeAfterMs: 900,
+  });
+  const tapsAtClose = adbCalls(adbLog).filter((l) => l.includes("shell input tap")).length;
+  await new Promise((r) => setTimeout(r, 1500));
+  const tapsLater = adbCalls(adbLog).filter((l) => l.includes("shell input tap")).length;
+  check(
+    "closing the socket stops the loop: no tap after the client leaves",
+    tapsAtClose > 0 && tapsAtClose === tapsLater,
+    `${tapsAtClose} tap saat putus, ${tapsLater} tap 1,5 detik kemudian`
+  );
+  delays.delete(goalDisconnect);
 
   // --- failure: impossible goal burns the step budget, then stops ---
   resetAdbFixture(node.workdir);
@@ -383,6 +481,42 @@ async function main() {
   })();
   check("unreachable model stops the loop with an error", offlineRun.events.at(-1)?.type === "error", String(offlineRun.events.at(-1)?.text).slice(0, 160));
   offlineNode.stop();
+
+  // --- a screenshot larger than the cap must not be buffered whole ---
+  const bigAdb = path.join(os.tmpdir(), `fake-adb-big-${process.pid}.sh`);
+  fs.writeFileSync(
+    bigAdb,
+    `#!/usr/bin/env bash\ncase "$*" in\n  *exec-out*)\n    i=0\n    while [ $i -lt 400 ]; do\n      head -c 262144 /dev/zero\n      i=$((i+1))\n      sleep 0.01\n    done ;;\n  *'wm size'*) printf 'Physical size: 1080x2400\\n' ;;\nesac\n`,
+    { mode: 0o755 }
+  );
+  const bigNode = await startNode({ INEEDBOT_ADB: bigAdb });
+  const rss = (pid) => {
+    try {
+      return Math.round(Number(fs.readFileSync(`/proc/${pid}/status`, "utf8").match(/VmRSS:\s+(\d+)/)[1]) / 1024);
+    } catch {
+      return -1;
+    }
+  };
+  const rssBefore = rss(bigNode.proc.pid);
+  let rssPeak = rssBefore;
+  const sampler = setInterval(() => (rssPeak = Math.max(rssPeak, rss(bigNode.proc.pid))), 10);
+  const bigStart = Date.now();
+  const bigRes = await fetch(`http://127.0.0.1:${bigNode.port}/screen`, { headers: auth });
+  const bigBody = await bigRes.json();
+  clearInterval(sampler);
+  const bigMs = Date.now() - bigStart;
+  check(
+    "an oversized screencap is capped while reading, without buffering it",
+    bigRes.status === 502 && /melebihi batas/.test(bigBody.error ?? "") && bigMs < 10_000,
+    `${bigMs} ms, ${bigBody.error ?? ""}`
+  );
+  check(
+    "the cap keeps the node's memory flat",
+    rssPeak >= 0 && rssPeak < rssBefore + 120,
+    `RSS ${rssBefore} MB → puncak ${rssPeak} MB`
+  );
+  bigNode.stop();
+  fs.rmSync(bigAdb, { force: true });
 
   modelServer.close();
 

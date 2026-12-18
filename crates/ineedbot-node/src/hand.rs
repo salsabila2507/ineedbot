@@ -11,7 +11,7 @@ use ineedbot_core::{AgentEvent, ByokConfig, ProviderKind, VaultEntry};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const MODEL_TIMEOUT: Duration = Duration::from_secs(75);
 const MAX_STEPS_LIMIT: u32 = 50;
@@ -164,71 +164,122 @@ pub struct HandRun {
     pub vault: Vec<VaultEntry>,
 }
 
-/// Pulls the single action object out of a model answer. Nothing is guessed: an
-/// answer without a parseable action is an error.
+/// Pulls the single action object out of a model answer.
+///
+/// The answer must be exactly one JSON object, or exactly one fenced block that
+/// holds one. Prose around the object, two objects, or an array is an error: a
+/// model that describes an action it did *not* choose must never have it run,
+/// so nothing is taken out of surrounding text.
 pub fn parse_action(raw: &str) -> Result<(Action, String), String> {
     let text = raw.trim();
-    let mut candidates: Vec<&str> = Vec::new();
-    for block in fenced_blocks(text) {
-        candidates.push(block);
-    }
-    candidates.push(text);
-    for object in balanced_objects(text) {
-        candidates.push(object);
+    if text.is_empty() {
+        return Err("jawaban model kosong".to_string());
     }
 
-    for candidate in candidates {
-        let Ok(value) = serde_json::from_str::<Value>(candidate.trim()) else {
-            continue;
-        };
-        let (action_value, thought) = match value.get("action") {
-            Some(action) if action.is_object() => (
-                action.clone(),
-                value
-                    .get("thought")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-            _ => (
-                value.clone(),
-                value
-                    .get("thought")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-        };
-        if let Ok(action) = serde_json::from_value::<Action>(action_value) {
-            return Ok((action, thought));
+    let fences = fenced_blocks(text);
+    let candidate = match fences.len() {
+        0 => text,
+        1 => {
+            let (outer_start, outer_end, inner) = fences[0];
+            let outside = format!("{}{}", &text[..outer_start], &text[outer_end..]);
+            if !outside.trim().is_empty() {
+                return Err(format!(
+                    "jawaban model memuat tulisan di luar blok JSON ({} karakter); hanya satu objek aksi yang diterima",
+                    outside.trim().chars().count()
+                ));
+            }
+            inner.trim()
         }
+        n => {
+            return Err(format!(
+                "jawaban model memuat {n} blok kode; hanya satu blok JSON aksi yang diterima"
+            ))
+        }
+    };
+
+    let objects = balanced_objects(candidate);
+    let value: Value = match serde_json::from_str::<Value>(candidate) {
+        Ok(value) => value,
+        Err(err) => {
+            if objects.len() > 1 {
+                return Err(format!(
+                    "jawaban model memuat {} objek JSON; hanya satu aksi per langkah yang diterima",
+                    objects.len()
+                ));
+            }
+            return Err(format!(
+                "jawaban model bukan satu objek JSON utuh ({err}); jawaban: {}",
+                sample(candidate, 160)
+            ));
+        }
+    };
+    if value.is_array() {
+        return Err(
+            "jawaban model berupa array; hanya satu objek aksi yang diterima".to_string(),
+        );
+    }
+    if !value.is_object() {
+        return Err(format!(
+            "jawaban model bukan objek JSON; jawaban: {}",
+            sample(candidate, 160)
+        ));
     }
 
-    let sample: String = text.chars().take(240).collect();
-    Err(format!(
-        "tidak ada objek aksi JSON yang valid; jawaban model: {sample}"
-    ))
+    let thought = value
+        .get("thought")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let action_value = match value.get("action") {
+        Some(action) if action.is_object() => action.clone(),
+        Some(action) if action.is_array() => {
+            return Err(format!(
+                "jawaban model memuat {} aksi di dalam \"action\"; hanya satu aksi per langkah yang diterima",
+                action.as_array().map(Vec::len).unwrap_or(0)
+            ))
+        }
+        Some(_) => {
+            return Err("nilai \"action\" pada jawaban model bukan objek aksi".to_string())
+        }
+        None => value.clone(),
+    };
+
+    match serde_json::from_value::<Action>(action_value) {
+        Ok(action) => Ok((action, thought)),
+        Err(err) => Err(format!(
+            "objek aksi tidak dikenali ({err}); jawaban: {}",
+            sample(candidate, 160)
+        )),
+    }
 }
 
-fn fenced_blocks(text: &str) -> Vec<&str> {
+fn sample(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// Fenced code blocks as `(start of fence, end of fence, body)`.
+fn fenced_blocks(text: &str) -> Vec<(usize, usize, &str)> {
     let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("```") {
-        let after = &rest[start + 3..];
-        let after = after.strip_prefix("json").unwrap_or(after);
-        match after.find("```") {
-            Some(end) => {
-                out.push(after[..end].trim());
-                rest = &after[end + 3..];
-            }
-            None => break,
+    let mut cursor = 0usize;
+    while let Some(open) = text[cursor..].find("```") {
+        let outer_start = cursor + open;
+        let mut body_start = outer_start + 3;
+        if text[body_start..].starts_with("json") {
+            body_start += 4;
         }
+        let Some(close) = text[body_start..].find("```") else {
+            break;
+        };
+        let body_end = body_start + close;
+        let outer_end = body_end + 3;
+        out.push((outer_start, outer_end, &text[body_start..body_end]));
+        cursor = outer_end;
     }
     out
 }
 
-/// Every top-level `{...}` group, outermost first, so a JSON object embedded in
-/// prose still parses.
+/// Every top-level `{...}` group, outermost first. Used to tell a model that
+/// answered with one object from one that answered with several.
 fn balanced_objects(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -284,18 +335,50 @@ async fn stop(tx: &mpsc::Sender<AgentEvent>, session_id: &str, text: String) {
     .await;
 }
 
+/// The client closed its socket: record it and leave before the next action
+/// reaches the device.
+async fn cancelled_stop(
+    tx: &mpsc::Sender<AgentEvent>,
+    workdir: &Path,
+    session_id: &str,
+    step: u32,
+) {
+    let record = audit_record(
+        session_id,
+        step,
+        &Action::Wait { ms: 0 },
+        "cancelled",
+        "koneksi klien terputus",
+    );
+    append_audit(workdir, &record);
+    stop(
+        tx,
+        session_id,
+        "hand dibatalkan: koneksi klien terputus, tidak ada aksi berikutnya yang dijalankan."
+            .to_string(),
+    )
+    .await;
+}
+
 /// Runs the loop until the model says `done`, an action fails fatally, a guard
-/// rejects the run, or the step budget is spent.
+/// rejects the run, the step budget is spent, or the client goes away.
+///
+/// `cancel` is the socket's liveness: when it flips to `true` (or its sender is
+/// dropped) the loop stops before the next screenshot or action, so a phone is
+/// never driven without a client watching.
 pub async fn run_hand(
     device: &dyn ScreenDevice,
     model: &dyn VisionModel,
     workdir: &Path,
     run: &HandRun,
     tx: &mpsc::Sender<AgentEvent>,
+    mut cancel: watch::Receiver<bool>,
 ) {
     let session_id = run.session_id.clone();
     let max_steps = run.max_steps.clamp(1, MAX_STEPS_LIMIT);
     let every = run.screenshot_every.clamp(1, SCREENSHOT_EVERY_LIMIT);
+    // One approval covers one credential `type` action, not the whole run.
+    let mut approvals_left = u32::from(run.approved);
 
     send(
         tx,
@@ -310,7 +393,21 @@ pub async fn run_hand(
     let mut executed: Vec<String> = Vec::new();
 
     for step in 1..=max_steps {
-        let screen = match device.screenshot().await {
+        if *cancel.borrow() {
+            cancelled_stop(tx, workdir, &session_id, step).await;
+            return;
+        }
+
+        let shot = tokio::select! {
+            biased;
+            _ = cancel.changed() => None,
+            shot = device.screenshot() => Some(shot),
+        };
+        let Some(shot) = shot else {
+            cancelled_stop(tx, workdir, &session_id, step).await;
+            return;
+        };
+        let screen = match shot {
             Ok(screen) => screen,
             Err(err) => {
                 let record = audit_record(
@@ -344,14 +441,20 @@ pub async fn run_hand(
             .await;
         }
 
-        let answer = match model
-            .decide(ModelPrompt {
+        let decided = tokio::select! {
+            biased;
+            _ = cancel.changed() => None,
+            decided = model.decide(ModelPrompt {
                 goal: &run.goal,
                 screen: &screen,
                 history: &history,
-            })
-            .await
-        {
+            }) => Some(decided),
+        };
+        let Some(decided) = decided else {
+            cancelled_stop(tx, workdir, &session_id, step).await;
+            return;
+        };
+        let answer = match decided {
             Ok(answer) => answer,
             Err(err) => {
                 stop(
@@ -367,19 +470,25 @@ pub async fn run_hand(
         let (action, thought) = match parse_action(&answer) {
             Ok(parsed) => parsed,
             Err(err) => {
+                // The audit keeps the answer's length only: its text can quote the
+                // screen or the typed payload.
                 let record = audit_record(
                     &session_id,
                     step,
                     &Action::Wait { ms: 0 },
                     "invalid_model_answer",
-                    err.as_str(),
+                    format!(
+                        "jawaban model {} karakter tidak bisa diparse",
+                        answer.chars().count()
+                    )
+                    .as_str(),
                 );
                 append_audit(workdir, &record);
                 stop(
                     tx,
                     &session_id,
                     format!(
-                        "hand berhenti di langkah {step}: model tidak mengembalikan JSON aksi yang valid ({err}). Tidak ada aksi yang dijalankan."
+                        "hand berhenti di langkah {step}: model tidak mengembalikan satu objek JSON aksi yang valid ({err}). Tidak ada aksi yang dijalankan."
                     ),
                 )
                 .await;
@@ -399,7 +508,7 @@ pub async fn run_hand(
         .await;
 
         if let Some(reason) = credential_block(&action, &run.vault) {
-            if !run.approved {
+            if approvals_left == 0 {
                 let record = audit_record(
                     &session_id,
                     step,
@@ -412,12 +521,13 @@ pub async fn run_hand(
                     tx,
                     &session_id,
                     format!(
-                        "aksi langkah {step} ditolak: {reason}. Setujui dulu (approved=true) sebelum mengetik kredensial."
+                        "aksi langkah {step} ditolak: {reason}. Satu persetujuan hanya berlaku untuk satu aksi type sensitif; minta persetujuan baru dari UI ponsel."
                     ),
                 )
                 .await;
                 return;
             }
+            approvals_left -= 1;
             let record = audit_record(
                 &session_id,
                 step,
@@ -465,7 +575,16 @@ pub async fn run_hand(
             return;
         }
 
-        match device.run_action(&action).await {
+        let acted = tokio::select! {
+            biased;
+            _ = cancel.changed() => None,
+            acted = device.run_action(&action) => Some(acted),
+        };
+        let Some(acted) = acted else {
+            cancelled_stop(tx, workdir, &session_id, step).await;
+            return;
+        };
+        match acted {
             Ok(detail) => {
                 let record = audit_record(&session_id, step, &action, "ok", detail.as_str());
                 append_audit(workdir, &record);
@@ -540,6 +659,9 @@ mod tests {
         screenshots: Mutex<usize>,
         actions: Mutex<Vec<String>>,
         fail_with: Option<DeviceError>,
+        /// When set, the first action "closes the client": the cancel flag flips
+        /// to true while that action is running.
+        cancel_on_action: Mutex<Option<watch::Sender<bool>>>,
     }
 
     impl FakeDevice {
@@ -548,6 +670,7 @@ mod tests {
                 screenshots: Mutex::new(0),
                 actions: Mutex::new(vec![]),
                 fail_with: None,
+                cancel_on_action: Mutex::new(None),
             }
         }
 
@@ -556,6 +679,12 @@ mod tests {
                 fail_with: Some(err),
                 ..Self::new()
             }
+        }
+
+        fn cancelling(sender: watch::Sender<bool>) -> Self {
+            let device = Self::new();
+            *device.cancel_on_action.lock().unwrap() = Some(sender);
+            device
         }
 
         fn actions(&self) -> Vec<String> {
@@ -582,6 +711,9 @@ mod tests {
         ) -> BoxFuture<'a, Result<String, DeviceError>> {
             Box::pin(async move {
                 self.actions.lock().unwrap().push(action.summary());
+                if let Some(sender) = self.cancel_on_action.lock().unwrap().take() {
+                    let _ = sender.send(true);
+                }
                 if let Some(ref err) = self.fail_with {
                     if !matches!(err, DeviceError::Adb(_)) {
                         return Err(err.clone());
@@ -655,10 +787,20 @@ mod tests {
         model: &dyn VisionModel,
         run: &HandRun,
     ) -> Vec<AgentEvent> {
+        let (_cancel_sender, cancel) = watch::channel(false);
+        collect_with_cancel(device, model, run, cancel).await
+    }
+
+    async fn collect_with_cancel(
+        device: &dyn ScreenDevice,
+        model: &dyn VisionModel,
+        run: &HandRun,
+        cancel: watch::Receiver<bool>,
+    ) -> Vec<AgentEvent> {
         let dir = std::env::temp_dir().join(format!("ineedbot-cu-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
-        run_hand(device, model, &dir, run, &tx).await;
+        run_hand(device, model, &dir, run, &tx, cancel).await;
         drop(tx);
         let mut events = vec![];
         while let Some(ev) = rx.recv().await {
@@ -688,28 +830,62 @@ mod tests {
 
     #[test]
     fn parses_an_action_object_inside_prose() {
-        let raw = "Saya akan menekan tombol. {\"type\":\"key\",\"key\":\"KEYCODE_HOME\"} selesai.";
-        let (action, _) = parse_action(raw).unwrap();
-        assert_eq!(
-            action,
-            Action::Key {
-                key: "KEYCODE_HOME".into()
-            }
-        );
+        // A described action is not an answer: the loop must never run it.
+        let raw = "Saya tidak akan menekan {\"type\":\"tap\",\"x\":999,\"y\":888} di situ.";
+        let err = parse_action(raw).unwrap_err();
+        assert!(err.contains("bukan satu objek JSON utuh"), "{err}");
     }
 
     #[test]
     fn prose_without_json_is_an_error() {
         let err = parse_action("Saya rasa kita harus membuka Pengaturan dulu.").unwrap_err();
-        assert!(err.contains("tidak ada objek aksi JSON"), "{err}");
+        assert!(err.contains("bukan satu objek JSON utuh"), "{err}");
     }
 
     #[test]
     fn json_that_is_not_an_action_is_an_error() {
         let err = parse_action(r#"{"say":"halo"}"#).unwrap_err();
-        assert!(err.contains("tidak ada objek aksi JSON"), "{err}");
+        assert!(err.contains("objek aksi tidak dikenali"), "{err}");
         let err = parse_action(r#"{"type":"double_click","x":1,"y":1}"#).unwrap_err();
-        assert!(err.contains("tidak ada objek aksi JSON"), "{err}");
+        assert!(err.contains("objek aksi tidak dikenali"), "{err}");
+    }
+
+    #[test]
+    fn two_actions_in_one_answer_are_rejected() {
+        let raw = "{\"action\":{\"type\":\"tap\",\"x\":11,\"y\":11}}\n{\"action\":{\"type\":\"tap\",\"x\":22,\"y\":22}}";
+        let err = parse_action(raw).unwrap_err();
+        assert!(err.contains("2 objek JSON"), "{err}");
+
+        let listed = r#"{"action":[{"type":"tap","x":11,"y":11},{"type":"tap","x":22,"y":22}]}"#;
+        let err = parse_action(listed).unwrap_err();
+        assert!(err.contains("2 aksi"), "{err}");
+
+        let bare = r#"[{"type":"tap","x":11,"y":11}]"#;
+        let err = parse_action(bare).unwrap_err();
+        assert!(err.contains("berupa array"), "{err}");
+    }
+
+    #[test]
+    fn text_outside_the_one_fenced_block_is_rejected() {
+        let raw = "ini hasilnya:\n```json\n{\"type\":\"tap\",\"x\":5,\"y\":6}\n```\nmohon dilanjutkan";
+        let err = parse_action(raw).unwrap_err();
+        assert!(err.contains("di luar blok"), "{err}");
+
+        let two_blocks =
+            "```json\n{\"type\":\"tap\",\"x\":5,\"y\":6}\n```\n```json\n{\"type\":\"done\"}\n```";
+        let err = parse_action(two_blocks).unwrap_err();
+        assert!(err.contains("2 blok kode"), "{err}");
+    }
+
+    #[test]
+    fn a_fence_with_only_the_object_is_accepted() {
+        let raw = "```json\n{\"thought\":\"tekan\",\"action\":{\"type\":\"tap\",\"x\":5,\"y\":6}}\n```";
+        let (action, thought) = parse_action(raw).unwrap();
+        assert_eq!(action, Action::Tap { x: 5, y: 6 });
+        assert_eq!(thought, "tekan");
+
+        let plain = r#"{"type":"tap","x":7,"y":8}"#;
+        assert_eq!(parse_action(plain).unwrap().0, Action::Tap { x: 7, y: 8 });
     }
 
     #[tokio::test]
@@ -721,7 +897,7 @@ mod tests {
         let errs = errors(&events);
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(
-            errs[0].contains("tidak mengembalikan JSON aksi yang valid"),
+            errs[0].contains("tidak mengembalikan satu objek JSON aksi yang valid"),
             "{}",
             errs[0]
         );
@@ -828,5 +1004,67 @@ mod tests {
         let errs = errors(&events);
         assert_eq!(errs.len(), 1);
         assert!(errs[0].contains("adb devices"), "{}", errs[0]);
+    }
+
+    #[tokio::test]
+    async fn a_closed_client_stops_the_loop_before_the_next_action() {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let device = FakeDevice::cancelling(cancel_tx);
+        let model = ScriptedModel::new(vec![
+            r#"{"type":"tap","x":1,"y":1}"#,
+            r#"{"type":"tap","x":2,"y":2}"#,
+            r#"{"type":"tap","x":3,"y":3}"#,
+            r#"{"type":"done"}"#,
+        ]);
+        let events = collect_with_cancel(&device, &model, &run(20, false), cancel_rx).await;
+        assert_eq!(
+            device.actions().len(),
+            1,
+            "nothing may run after the client closed: {:?}",
+            device.actions()
+        );
+        let errs = errors(&events);
+        assert!(errs.iter().any(|e| e.contains("dibatalkan")), "{errs:?}");
+    }
+
+    #[tokio::test]
+    async fn one_approval_covers_only_one_credential_action() {
+        let device = FakeDevice::new();
+        let model = ScriptedModel::new(vec![
+            r#"{"action":{"type":"type","text":"hunter2","target":"Password"}}"#,
+            r#"{"action":{"type":"type","text":"hunter2","target":"Password"}}"#,
+            r#"{"action":{"type":"done"}}"#,
+        ]);
+        let events = collect(&device, &model, &run(5, true)).await;
+        assert_eq!(
+            device.actions().len(),
+            1,
+            "the second secret must need a new approval: {:?}",
+            device.actions()
+        );
+        let errs = errors(&events);
+        assert!(
+            errs.iter().any(|e| e.contains("Satu persetujuan")),
+            "{errs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_audit_records_only_the_length_of_a_bad_answer() {
+        let dir = std::env::temp_dir().join(format!("ineedbot-audit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let device = FakeDevice::new();
+        let model = ScriptedModel::new(vec!["kata sandi hunter2 ada di layar ini"]);
+        let (tx, mut rx) = mpsc::channel::<AgentEvent>(16);
+        let (_cancel_sender, cancel) = watch::channel(false);
+        run_hand(&device, &model, &dir, &run(2, false), &tx, cancel).await;
+        drop(tx);
+        while rx.recv().await.is_some() {}
+        let audit =
+            std::fs::read_to_string(dir.join(".ineedbot_state").join("hand_audit.jsonl")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(audit.contains("invalid_model_answer"), "{audit}");
+        assert!(!audit.contains("hunter2"), "audit leaked the answer: {audit}");
+        assert!(audit.contains("karakter tidak bisa diparse"), "{audit}");
     }
 }

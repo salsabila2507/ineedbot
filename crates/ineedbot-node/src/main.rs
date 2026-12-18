@@ -81,8 +81,11 @@ async fn run_hand_cli(goal: String) -> i32 {
     println!("hand: {goal}");
     println!("perangkat: {}", device.label());
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
+    // The terminal client stays attached for the whole run, so this sender is
+    // only dropped when the process ends.
+    let (_cancel_sender, cancel) = tokio::sync::watch::channel(false);
     let loop_task = tokio::spawn(async move {
-        hand::run_hand(&device, &model, &workdir, &run, &tx).await;
+        hand::run_hand(&device, &model, &workdir, &run, &tx, cancel).await;
     });
 
     let mut frames = 0usize;
@@ -535,6 +538,9 @@ async fn run_prompt_pipeline(
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(128);
+    // Lives exactly as long as this socket: the Hand loop subscribes to it and
+    // stops before touching the device once the client is gone.
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
     let ineed_ok = bridge::check_ineed_health(
         &state.http,
@@ -766,6 +772,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 let workdir = state.workdir.clone();
                 let vault = store::load_vault(&state.workdir);
                 let tx = ev_tx.clone();
+                let cancel = cancel_rx.clone();
                 tokio::spawn(async move {
                     let model = hand::OpenAiVision::new(http, byok);
                     let run = hand::HandRun {
@@ -776,7 +783,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         approved,
                         vault,
                     };
-                    hand::run_hand(device.as_ref(), &model, &workdir, &run, &tx).await;
+                    hand::run_hand(device.as_ref(), &model, &workdir, &run, &tx, cancel).await;
                 });
             }
             ClientEnvelope::UploadClientLogs { logs } => {
@@ -920,6 +927,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
+    let _ = cancel_tx.send(true);
     writer.abort();
 }
 
