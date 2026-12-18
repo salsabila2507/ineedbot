@@ -12,7 +12,7 @@ use std::{
     io::Write,
     path::Path,
     process::Stdio,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::AsyncReadExt, process::Command, sync::Mutex};
 
@@ -29,6 +29,14 @@ const MAX_SWIPE_MS: u32 = 3_000;
 /// adb runs, because a huge argument fails as `E2BIG` and would look like a dead
 /// device rather than a bad action.
 pub const MAX_TYPE_CHARS: usize = 4_000;
+/// How long a `type` action waits for the field to take input focus before it
+/// types anyway. Only the type path waits at all; it stops as soon as the IME
+/// reports focus.
+const FOCUS_TIMEOUT: Duration = Duration::from_millis(1_500);
+const FOCUS_POLL: Duration = Duration::from_millis(60);
+/// Last-resort pause for devices whose `dumpsys input_method` carries none of the
+/// markers we know.
+const FOCUS_FALLBACK: Duration = Duration::from_millis(120);
 const AUDIT_MAX_BYTES: u64 = 512_000;
 const AUDIT_KEEP_BYTES: usize = 256_000;
 /// Serialises the audit write and the trim that follows it, so two runs writing
@@ -70,6 +78,11 @@ pub enum Action {
         /// The model marks a field sensitive when it is a credential.
         #[serde(default)]
         sensitive: bool,
+        /// Where the field is, when the model knows: the tap that focuses it.
+        #[serde(default)]
+        x: Option<u32>,
+        #[serde(default)]
+        y: Option<u32>,
     },
     /// Android key name (`KEYCODE_HOME`) or number (`3`).
     Key {
@@ -471,20 +484,7 @@ impl AdbDevice {
                 .await?;
                 Ok(format!("swipe {x1},{y1} -> {x2},{y2}"))
             }
-            Action::Type { text, .. } => {
-                if text.trim().is_empty() {
-                    return Err(DeviceError::Rejected("teks yang diketik kosong".into()));
-                }
-                let chars = text.chars().count();
-                if chars > MAX_TYPE_CHARS {
-                    return Err(DeviceError::Rejected(format!(
-                        "teks {chars} karakter melebihi batas {MAX_TYPE_CHARS}"
-                    )));
-                }
-                let escaped = adb_text_arg(text);
-                self.input(&["text", &escaped]).await?;
-                Ok(format!("mengetik {chars} karakter"))
-            }
+            Action::Type { text, x, y, .. } => self.type_text(text, *x, *y).await,
             Action::Key { key } => {
                 let key = key.trim();
                 let valid = key
@@ -545,6 +545,121 @@ impl AdbDevice {
         }
     }
 
+    /// Typing needs the field focused before the first character goes out, or
+    /// that character is dropped. Tap the field when we know where it is, wait
+    /// for the IME to report a focused connection (bounded), type, then read the
+    /// field back and retry once if the text did not land as a whole.
+    async fn type_text(
+        &self,
+        text: &str,
+        x: Option<u32>,
+        y: Option<u32>,
+    ) -> Result<String, DeviceError> {
+        if text.trim().is_empty() {
+            return Err(DeviceError::Rejected("teks yang diketik kosong".into()));
+        }
+        let chars = text.chars().count();
+        if chars > MAX_TYPE_CHARS {
+            return Err(DeviceError::Rejected(format!(
+                "teks {chars} karakter melebihi batas {MAX_TYPE_CHARS}"
+            )));
+        }
+        let escaped = adb_text_arg(text);
+
+        self.focus_field(x, y).await?;
+        let before = self.focused_field_text().await;
+        self.input(&["text", &escaped]).await?;
+        let mut after = self.focused_field_text().await;
+        let mut attempts = 1;
+        let Some(before) = before else {
+            // No readable field, so there is nothing to compare against; say so
+            // instead of claiming the text landed.
+            return Ok(format!("mengetik {chars} karakter (tidak bisa diverifikasi)"));
+        };
+
+        if !field_holds(after.as_deref(), &before, text) {
+            if let Some(current) = after.as_deref() {
+                let added = added_part(current, &before);
+                // The usual failure is lost leading characters: the field holds a
+                // suffix of what we sent, so delete exactly that and try again.
+                let lost = added.chars().count();
+                if lost > 0 && text.ends_with(added) && lost < chars {
+                    let mut args = vec!["keyevent"; lost + 1];
+                    for slot in args.iter_mut().skip(1) {
+                        *slot = "KEYCODE_DEL";
+                    }
+                    self.input(&args).await?;
+                }
+            }
+            self.focus_field(x, y).await?;
+            self.input(&["text", &escaped]).await?;
+            attempts += 1;
+            after = self.focused_field_text().await;
+        }
+
+        if !field_holds(after.as_deref(), &before, text) {
+            let read = after
+                .as_deref()
+                .map(|value| value.chars().count())
+                .unwrap_or(0);
+            return Err(DeviceError::Rejected(format!(
+                "teks tidak masuk utuh ke kolom setelah {attempts} percobaan: {chars} karakter dikirim, {read} karakter terbaca di kolom"
+            )));
+        }
+        Ok(format!("mengetik {chars} karakter, terverifikasi"))
+    }
+
+    /// Taps the field (when its position is known) and waits until the IME
+    /// reports focus, at most `FOCUS_TIMEOUT`, then a short fixed fallback.
+    async fn focus_field(&self, x: Option<u32>, y: Option<u32>) -> Result<(), DeviceError> {
+        if let (Some(x), Some(y)) = (x, y) {
+            self.check_point(x, y).await?;
+            self.input(&["tap", &x.to_string(), &y.to_string()]).await?;
+        }
+        let deadline = Instant::now() + FOCUS_TIMEOUT;
+        loop {
+            if self.ime_focused().await {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(FOCUS_POLL).await;
+        }
+        // Devices whose dumpsys has no marker we recognise land here; a short
+        // delay is all we add, and only on the type path.
+        tokio::time::sleep(FOCUS_FALLBACK).await;
+        Ok(())
+    }
+
+    async fn ime_focused(&self) -> bool {
+        let Ok(out) = self
+            .run(&["shell", "dumpsys", "input_method"], ACTION_TIMEOUT)
+            .await
+        else {
+            return false;
+        };
+        out.status.success() && ime_ready(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// Text of the focused editable field, read through uiautomator. `None` when
+    /// the device cannot report it, in which case nothing is claimed either way.
+    async fn focused_field_text(&self) -> Option<String> {
+        const DUMP: &str = "/sdcard/ineedbot_ui.xml";
+        let dumped = self
+            .run(&["shell", "uiautomator", "dump", DUMP], ACTION_TIMEOUT)
+            .await
+            .ok()?;
+        if !dumped.status.success() {
+            return None;
+        }
+        let xml = self.run(&["exec-out", "cat", DUMP], ACTION_TIMEOUT).await.ok()?;
+        if !xml.status.success() {
+            return None;
+        }
+        focused_editable_text(&String::from_utf8_lossy(&xml.stdout))
+    }
+
     async fn check_point(&self, x: u32, y: u32) -> Result<(), DeviceError> {
         let Some((w, h)) = self.screen_size().await else {
             return Err(DeviceError::Adb(
@@ -557,6 +672,66 @@ impl AdbDevice {
             )));
         }
         Ok(())
+    }
+}
+
+/// Whether `dumpsys input_method` reports a field that can take text. Different
+/// Android versions print different markers, so any one of them is enough.
+pub fn ime_ready(dumpsys: &str) -> bool {
+    const MARKERS: [&str; 5] = [
+        "mInputShown=true",
+        "isInputViewShown=true",
+        "mServedInputConnection=android",
+        "mServedInputConnection=com",
+        "mCurFocusedWindow=Window{",
+    ];
+    MARKERS.iter().any(|marker| dumpsys.contains(marker))
+}
+
+/// Text of the focused `EditText` inside a `uiautomator dump` document.
+pub fn focused_editable_text(xml: &str) -> Option<String> {
+    for node in xml.split("<node").skip(1) {
+        let Some(end) = node.find('>') else {
+            continue;
+        };
+        let attrs = &node[..end];
+        if !attrs.contains(r#"focused="true""#) || !attrs.contains("EditText") {
+            continue;
+        }
+        let value = attribute(attrs, "text")?;
+        return Some(xml_unescape(&value));
+    }
+    None
+}
+
+fn attribute(attrs: &str, name: &str) -> Option<String> {
+    let needle = format!(r#"{name}=""#);
+    let start = attrs.find(&needle)? + needle.len();
+    let rest = &attrs[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#10;", "\n")
+        .replace("&amp;", "&")
+}
+
+/// What the field gained, given what it held before.
+fn added_part<'a>(after: &'a str, before: &str) -> &'a str {
+    after.strip_prefix(before).unwrap_or(after)
+}
+
+/// Whether the field now holds the text we sent. `None` means the device could
+/// not be read, which is not a failure.
+fn field_holds(after: Option<&str>, before: &str, text: &str) -> bool {
+    match after {
+        None => true,
+        Some(after) => added_part(after, before).contains(text) || after.contains(text),
     }
 }
 
@@ -595,6 +770,7 @@ pub fn credential_block(action: &Action, vault: &[VaultEntry]) -> Option<String>
         text,
         target,
         sensitive,
+        ..
     } = action
     else {
         return None;
@@ -748,6 +924,8 @@ mod tests {
             text: "hunter2-rahasia".into(),
             target: Some("password".into()),
             sensitive: true,
+        x: None,
+        y: None,
         };
         let summary = action.summary();
         assert!(!summary.contains("hunter2"));
@@ -760,6 +938,8 @@ mod tests {
             text: "login hunter2".into(),
             target: None,
             sensitive: false,
+        x: None,
+        y: None,
         };
         assert!(credential_block(&secret_action, &vault("hunter2")).is_some());
 
@@ -767,6 +947,8 @@ mod tests {
             text: "apa saja".into(),
             target: Some("Kata Sandi".into()),
             sensitive: false,
+        x: None,
+        y: None,
         };
         // lowercase hint match on a mixed-case target
         assert!(credential_block(&password_field, &[]).is_some());
@@ -775,6 +957,8 @@ mod tests {
             text: "1234".into(),
             target: None,
             sensitive: true,
+        x: None,
+        y: None,
         };
         assert!(credential_block(&sensitive, &[]).is_some());
 
@@ -782,6 +966,8 @@ mod tests {
             text: "pengaturan".into(),
             target: Some("kotak pencarian".into()),
             sensitive: false,
+        x: None,
+        y: None,
         };
         assert!(credential_block(&plain, &vault("hunter2")).is_none());
     }
@@ -887,11 +1073,18 @@ mod tests {
                 text: text.into(),
                 target: None,
                 sensitive: false,
+            x: None,
+            y: None,
             })
             .await
             .expect("type must run");
+        let sent: Vec<String> = fake
+            .calls()
+            .into_iter()
+            .filter(|call| call.contains("input text"))
+            .collect();
         assert_eq!(
-            fake.calls(),
+            sent,
             vec!["shell input text 'it'\\''s;%srm%s-rf%s/%s$(reboot)'".to_string()],
             "the whole text must stay a single, quoted argument"
         );
@@ -906,11 +1099,18 @@ mod tests {
                 text: "diskon 100%".into(),
                 target: None,
                 sensitive: false,
+            x: None,
+            y: None,
             })
             .await
             .expect("type must run");
+        let sent: Vec<String> = fake
+            .calls()
+            .into_iter()
+            .filter(|call| call.contains("input text"))
+            .collect();
         assert_eq!(
-            fake.calls(),
+            sent,
             vec!["shell input text 'diskon%s100%'".to_string()],
             "input replaces %s with a space and leaves a lone % alone"
         );
@@ -968,6 +1168,8 @@ mod tests {
                 text: "a".repeat(MAX_TYPE_CHARS + 1),
                 target: None,
                 sensitive: false,
+            x: None,
+            y: None,
             })
             .await
             .expect_err("must be rejected");
@@ -1004,6 +1206,220 @@ mod tests {
             fake.calls().last().unwrap(),
             "shell input keyevent KEYCODE_HOME"
         );
+    }
+
+    /// A fake adb with a text field: tapping focuses it, `dumpsys` reports the
+    /// focus, uiautomator reports the field, and `input text` appends to it.
+    #[cfg(unix)]
+    fn keyboard_adb(drop_first_char: bool) -> FakeAdb {
+        let body = format!(
+            r#"dir="$(dirname "$0")"
+touch "$dir/focus" "$dir/text"
+case "$*" in
+  *"dumpsys input_method"*)
+    if [ "$(cat "$dir/focus")" = "1" ]; then
+      printf 'mInputShown=true\nmServedInputConnection=android.view.inputmethod.InputConnectionImpl@1\n'
+    else
+      printf 'mInputShown=false\nmServedInputConnection=null\n'
+    fi ;;
+  *'wm size'*) printf 'Physical size: 1080x2400\n' ;;
+  *"uiautomator dump"*) echo "UI hierchary dumped to: /sdcard/ineedbot_ui.xml" ;;
+  *"exec-out cat"*) printf '<hierarchy><node class="android.widget.EditText" text="%s" focused="true"/></hierarchy>\n' "$(cat "$dir/text")" ;;
+  *"input tap"*) echo 1 > "$dir/focus" ;;
+  *"input text"*)
+    arg="${{@: -1}}"
+    value=$(printf '%s' "$arg" | sed -e "s/'\\\\''/'/g" -e "s/%s/ /g" -e "s/^'//" -e "s/'$//")
+    n=$(( $(cat "$dir/attempts" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$dir/attempts"
+    if [ {drop_first_char} = true ] && [ "$n" -le 1 ]; then value="${{value:1}}"; fi
+    printf '%s' "$value" >> "$dir/text" ;;
+  *"input keyevent"*)
+    n=$(printf '%s' "$*" | grep -o KEYCODE_DEL | wc -l)
+    current="$(cat "$dir/text")"
+    keep=$(( ${{#current}} - n )); [ $keep -lt 0 ] && keep=0
+    printf '%s' "${{current:0:$keep}}" > "$dir/text" ;;
+esac
+"#,
+            drop_first_char = if drop_first_char { "true" } else { "false" }
+        );
+        FakeAdb::with_body(&body)
+    }
+
+    #[cfg(unix)]
+    fn field_text(fake: &FakeAdb) -> String {
+        std::fs::read_to_string(fake.dir.join("text")).unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn typing_retries_once_when_the_first_character_is_dropped() {
+        // The field is focused by the tap, but the first text call still loses a
+        // character, exactly as the phone did when the IME was not ready.
+        let fake = keyboard_adb(true);
+        let detail = fake
+            .device()
+            .execute(&Action::Type {
+                text: "Andi Uji".into(),
+                target: Some("nama".into()),
+                sensitive: false,
+                x: Some(540),
+                y: Some(700),
+            })
+            .await
+            .expect("the retry must recover the text");
+
+        assert_eq!(field_text(&fake), "Andi Uji", "field holds {:?}", field_text(&fake));
+        assert!(detail.contains("terverifikasi"), "{detail}");
+        let sent = fake
+            .calls()
+            .iter()
+            .filter(|call| call.contains("input text"))
+            .count();
+        assert_eq!(sent, 2, "exactly one retry: {:?}", fake.calls());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn typing_taps_the_field_before_it_sends_text() {
+        let fake = keyboard_adb(false);
+        fake.device()
+            .execute(&Action::Type {
+                text: "Andi Uji".into(),
+                target: None,
+                sensitive: false,
+                x: Some(540),
+                y: Some(700),
+            })
+            .await
+            .expect("type must run");
+
+        let calls = fake.calls();
+        let tap = calls
+            .iter()
+            .position(|call| call.contains("input tap 540 700"))
+            .expect("the field must be tapped");
+        let text = calls
+            .iter()
+            .position(|call| call.contains("input text"))
+            .expect("text must be sent");
+        assert!(tap < text, "tap must come first: {calls:?}");
+        assert!(
+            calls.iter().any(|call| call.contains("dumpsys input_method")),
+            "focus is polled before typing: {calls:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn typing_stops_waiting_as_soon_as_focus_is_ready() {
+        let fake = keyboard_adb(false);
+        let started = std::time::Instant::now();
+        fake.device()
+            .execute(&Action::Type {
+                text: "halo".into(),
+                target: None,
+                sensitive: false,
+                x: Some(10),
+                y: Some(20),
+            })
+            .await
+            .expect("type must run");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(900),
+            "a focused field must not cost the whole timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn typing_gives_up_waiting_after_the_focus_timeout() {
+        // dumpsys never reports focus: the wait is bounded, and the text is still
+        // sent (the verification is what catches a bad result).
+        let fake = FakeAdb::with_body(
+            "case \"$*\" in\n\
+             *'dumpsys input_method'*) printf 'mInputShown=false\\nmServedInputConnection=null\\n' ;;\n\
+             *'uiautomator dump'*) : ;;\n\
+             *'exec-out cat'*) printf '<hierarchy/>\\n' ;;\n\
+             esac\n",
+        );
+        let started = std::time::Instant::now();
+        let detail = fake
+            .device()
+            .execute(&Action::Type {
+                text: "halo".into(),
+                target: None,
+                sensitive: false,
+                x: None,
+                y: None,
+            })
+            .await
+            .expect("type must still run");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1_400),
+            "must wait for focus first: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(3_500),
+            "the wait must be bounded: {elapsed:?}"
+        );
+        assert!(detail.contains("tidak bisa diverifikasi"), "{detail}");
+        assert!(fake
+            .calls()
+            .iter()
+            .any(|call| call.contains("input text")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_actions_do_not_wait_for_focus() {
+        let fake = keyboard_adb(false);
+        let started = std::time::Instant::now();
+        fake.device()
+            .execute(&Action::Tap { x: 100, y: 200 })
+            .await
+            .expect("tap must run");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "a tap must not inherit the typing pause: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !fake.calls().iter().any(|call| call.contains("dumpsys")),
+            "no focus polling outside the type path: {:?}",
+            fake.calls()
+        );
+    }
+
+    #[test]
+    fn ime_markers_are_recognised_across_android_versions() {
+        assert!(ime_ready("  mInputShown=true\n"));
+        assert!(ime_ready("isInputViewShown=true"));
+        assert!(ime_ready(
+            "mServedInputConnection=android.view.inputmethod.InputConnectionImpl@9"
+        ));
+        assert!(!ime_ready("mInputShown=false\nmServedInputConnection=null\n"));
+        assert!(!ime_ready(""));
+    }
+
+    #[test]
+    fn the_focused_editable_field_is_read_from_the_dump() {
+        let xml = r#"<hierarchy><node class="android.widget.EditText" text="" focused="false"/><node class="android.widget.EditText" text="Andi Uji" focused="true"/><node class="android.widget.Button" text="Simpan" focused="true"/></hierarchy>"#;
+        assert_eq!(focused_editable_text(xml).as_deref(), Some("Andi Uji"));
+        let escaped = r#"<hierarchy><node class="android.widget.EditText" text="a &amp; b" focused="true"/></hierarchy>"#;
+        assert_eq!(focused_editable_text(escaped).as_deref(), Some("a & b"));
+        assert_eq!(focused_editable_text("<hierarchy/>"), None);
+    }
+
+    #[test]
+    fn a_lost_leading_character_is_detected() {
+        assert!(!field_holds(Some("ndi Uji"), "", "Andi Uji"));
+        assert!(field_holds(Some("Andi Uji"), "", "Andi Uji"));
+        assert!(field_holds(Some("Mr. Andi Uji"), "Mr. ", "Andi Uji"));
+        assert!(field_holds(None, "", "Andi Uji"));
+        assert_eq!(added_part("ndi Uji", ""), "ndi Uji");
+        assert_eq!(added_part("Mr. Andi", "Mr. "), "Andi");
     }
 
     #[cfg(unix)]
@@ -1118,6 +1534,8 @@ mod tests {
                 text: "   ".into(),
                 target: None,
                 sensitive: false,
+            x: None,
+            y: None,
             })
             .await
             .expect_err("must fail");
@@ -1130,6 +1548,8 @@ mod tests {
             text: "rahasia-sekali".into(),
             target: Some("password".into()),
             sensitive: true,
+        x: None,
+        y: None,
         };
         let record = audit_record("s1", 4, &action, "blocked", "butuh persetujuan");
         let raw = record.to_string();

@@ -60,11 +60,12 @@ Jawab HANYA dengan satu objek JSON, tanpa teks lain, tanpa blok kode:\n\
 Aksi yang boleh dipakai:\n\
 {\"type\":\"tap\",\"x\":<int>,\"y\":<int>}\n\
 {\"type\":\"swipe\",\"x1\":<int>,\"y1\":<int>,\"x2\":<int>,\"y2\":<int>,\"duration_ms\":<int>}\n\
-{\"type\":\"type\",\"text\":\"<teks>\",\"target\":\"<nama kolom>\",\"sensitive\":<true bila kolom rahasia>}\n\
+{\"type\":\"type\",\"text\":\"<teks>\",\"target\":\"<nama kolom>\",\"x\":<int>,\"y\":<int>,\"sensitive\":<true bila kolom rahasia>}\n\
 {\"type\":\"key\",\"key\":\"KEYCODE_HOME|KEYCODE_BACK|KEYCODE_ENTER|KEYCODE_APP_SWITCH\"}\n\
 {\"type\":\"scroll\",\"dy\":<int, positif untuk menggulir ke bawah>}\n\
 {\"type\":\"wait\",\"ms\":<int>}\n\
 {\"type\":\"done\",\"note\":\"<ringkasan hasil>\"}\n\
+Untuk type, sertakan x dan y titik kolom: agent mengetuk kolom itu dulu supaya fokus siap sebelum huruf pertama dikirim. \
 Koordinat dalam piksel layar. Setelah aplikasi dibuka atau halaman berganti, gunakan wait lalu periksa lagi. \
 Kirim done segera setelah tujuan pada layar sudah tercapai.";
 

@@ -127,8 +127,19 @@ function resetAdbFixture(workdir) {
   const state = path.join(workdir, "fake-adb.state");
   fs.writeFileSync(log, "");
   fs.writeFileSync(state, "0");
+  for (const suffix of [".focus", ".text", ".polls", ".attempts"]) {
+    fs.rmSync(state + suffix, { force: true });
+  }
   return { log, state };
 }
+
+const typedField = (workdir) => {
+  try {
+    return fs.readFileSync(path.join(workdir, "fake-adb.state.text"), "utf8");
+  } catch {
+    return "<tidak ada>";
+  }
+};
 
 function adbCalls(logPath) {
   return fs
@@ -257,6 +268,74 @@ async function main() {
     scrolled.status === 200 && scrollLine.endsWith("input swipe 140 1200 940 1200 300"),
     scrollLine
   );
+
+  // --- typing: tap the field, wait for focus, verify the result ---
+  resetAdbFixture(node.workdir);
+  const typeStarted = Date.now();
+  const typed = await post({ type: "type", text: "Andi Uji", target: "nama", x: 540, y: 700 });
+  const typedBody = await typed.json();
+  const typeMs = Date.now() - typeStarted;
+  const typeCalls = adbCalls(adbLog);
+  const tapAt = typeCalls.findIndex((l) => l.includes("input tap 540 700"));
+  const textAt = typeCalls.findIndex((l) => l.includes("input text"));
+  check(
+    "type is verified against the field",
+    typed.status === 200 && /terverifikasi/.test(typedBody.result ?? ""),
+    JSON.stringify(typedBody)
+  );
+  check(
+    "type taps the field before the first character",
+    tapAt >= 0 && textAt > tapAt,
+    typeCalls.slice(0, 6).join(" | ")
+  );
+  check("the field holds exactly the text that was sent", typedField(node.workdir) === "Andi Uji", JSON.stringify(typedField(node.workdir)));
+  check("the focus wait stops as soon as the IME is ready", typeMs < 900, `${typeMs} ms`);
+
+  // A tap must not inherit the typing pause.
+  resetAdbFixture(node.workdir);
+  const plainTapStarted = Date.now();
+  await post({ type: "tap", x: 170, y: 420 });
+  const plainTapMs = Date.now() - plainTapStarted;
+  check(
+    "a tap does not wait for focus",
+    plainTapMs < 250 && !adbCalls(adbLog).some((l) => l.includes("dumpsys")),
+    `${plainTapMs} ms`
+  );
+
+  // A device that never reports focus: the wait is bounded, the text still goes.
+  const neverNode = await startNode({ FAKE_ADB_IME: "never" });
+  const neverStarted = Date.now();
+  const neverRes = await fetch(`http://127.0.0.1:${neverNode.port}/act`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ type: "type", text: "halo", x: 100, y: 200 }),
+  });
+  const neverMs = Date.now() - neverStarted;
+  check(
+    "the focus wait is bounded when the IME never reports",
+    neverRes.status === 200 && neverMs >= 1400 && neverMs < 3500,
+    `${neverMs} ms, status ${neverRes.status}`
+  );
+  neverNode.stop();
+
+  // A device that drops the first character: one retry must recover the text.
+  const dropNode = await startNode({ FAKE_ADB_DROP_FIRST: "1" });
+  const dropRes = await fetch(`http://127.0.0.1:${dropNode.port}/act`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ type: "type", text: "Andi Uji", target: "nama", x: 540, y: 700 }),
+  });
+  const dropBody = await dropRes.json();
+  const dropLog = fs.readFileSync(path.join(dropNode.workdir, "fake-adb.log"), "utf8").split("\n");
+  check(
+    "a dropped first character is retried once and recovered",
+    dropRes.status === 200 &&
+      /terverifikasi/.test(dropBody.result ?? "") &&
+      dropLog.filter((l) => l.includes("input text")).length === 2 &&
+      typedField(dropNode.workdir) === "Andi Uji",
+    `${JSON.stringify(dropBody)} field=${JSON.stringify(typedField(dropNode.workdir))}`
+  );
+  dropNode.stop();
 
   const longText = await post({ type: "type", text: "a".repeat(4001), target: "kotak pencarian" });
   const longBody = await longText.json();

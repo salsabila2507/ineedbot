@@ -128,7 +128,7 @@ INEEDBOT_ADB_SERIAL=emulator-5554    # default: perangkat pertama
 | Endpoint | Isi |
 | --- | --- |
 | `GET /screen` | `{ok, format:"png", width, height, bytes, image_b64}` dari `adb exec-out screencap -p`. Batas 8 MiB, timeout 20 detik. |
-| `POST /act` | Satu aksi JSON: `{"type":"tap","x":170,"y":420}`, `{"type":"swipe","x1":..,"y1":..,"x2":..,"y2":..}`, `{"type":"type","text":"halo","target":"kotak pencarian"}`, `{"type":"key","key":"KEYCODE_HOME"}`, `{"type":"scroll","dy":-600}`, `{"type":"wait","ms":800}`. Timeout 15 detik per aksi. |
+| `POST /act` | Satu aksi JSON: `{"type":"tap","x":170,"y":420}`, `{"type":"swipe","x1":..,"y1":..,"x2":..,"y2":..}`, `{"type":"type","text":"halo","target":"kotak pencarian","x":540,"y":700}`, `{"type":"key","key":"KEYCODE_HOME"}`, `{"type":"scroll","dy":-600}`, `{"type":"wait","ms":800}`. Timeout 15 detik per aksi. |
 
 ```bash
 TOKEN=inb_xxx
@@ -141,6 +141,16 @@ Aksi di luar ukuran layar ditolak (`400`) tanpa pernah dikirim ke perangkat.
 Teks lebih dari 4000 karakter ditolak (`400`, bukan `502`), karena argumen adb
 sepanjang itu gagal sebagai "argument list too long" dan tidak boleh terlihat
 seperti perangkat yang mati.
+
+Mengetik tidak langsung mengirim teks. Kalau aksi membawa `x`/`y`, node mengetuk
+titik itu dulu, lalu menunggu sampai `dumpsys input_method` melaporkan kolom yang
+siap menerima teks (maksimal 1500 ms, berhenti begitu siap, dengan jeda pendek
+120 ms hanya sebagai cadangan). Setelah mengirim, node membaca nilai kolom yang
+fokus lewat `uiautomator dump` dan membandingkannya dengan teks yang dikirim; kalau
+tidak cocok (gejala klasik: huruf pertama hilang karena IME belum siap) ia
+menghapus sisa yang masuk dan mengulang sekali. Bila tetap tidak utuh, aksi
+dilaporkan sebagai penolakan dengan jumlah karakter dikirim vs terbaca, bukan
+diam. Aksi selain `type` tidak menunggu apa pun.
 
 Mengetik kredensial (kolom bertanda password/OTP, `sensitive:true`, atau teks
 yang memuat secret dari Vault) ditolak (`403`) kecuali disetujui dengan
