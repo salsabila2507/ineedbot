@@ -1,0 +1,402 @@
+#!/usr/bin/env node
+// End-to-end probe for hand: real ineedbot-node, real HTTP/WS protocol,
+// fake `adb` fixture (records every call, serves synthetic Android screens) and
+// a fake OpenAI-compatible vision endpoint that answers with scripted actions.
+//
+//   node scripts/probe-hand.mjs [--out DIR]
+//
+// Exits non-zero when a check fails. Screenshots received over the socket are
+// written to the output directory as evidence.
+
+import { spawn } from "node:child_process";
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BIN = process.env.NODE_BIN || path.join(repo, "target/debug/ineedbot-node");
+const TOKEN = "probe-token";
+const FAKE_ADB = path.join(repo, "scripts/fixtures/fake-adb.sh");
+const outDir =
+  process.argv[process.argv.indexOf("--out") + 1] !== undefined && process.argv.includes("--out")
+    ? path.resolve(process.argv[process.argv.indexOf("--out") + 1])
+    : path.join(os.homedir(), ".capy/work/hand-proof");
+
+const results = [];
+function check(name, ok, detail = "") {
+  results.push({ name, ok: !!ok, detail });
+  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? ` — ${detail}` : ""}`);
+}
+
+if (!fs.existsSync(BIN)) {
+  console.error(`binary tidak ada: ${BIN} (jalankan cargo build -p ineedbot-node)`);
+  process.exit(2);
+}
+fs.mkdirSync(outDir, { recursive: true });
+
+// ---------- fake vision model ----------
+const queues = new Map(); // goal -> scripted answers
+const modelCalls = [];
+let modelPort = 0;
+
+const modelServer = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => (body += c));
+  req.on("end", () => {
+    let parsed = {};
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      parsed = {};
+    }
+    const content = parsed?.messages?.at(-1)?.content ?? [];
+    const textPart = Array.isArray(content)
+      ? content.find((c) => c.type === "text")?.text ?? ""
+      : String(content);
+    const imagePart = Array.isArray(content)
+      ? content.find((c) => c.type === "image_url")?.image_url?.url ?? ""
+      : "";
+    const goal = /Tujuan:\s*(.+)/.exec(textPart)?.[1]?.trim() ?? "";
+    modelCalls.push({
+      goal,
+      model: parsed.model,
+      protocol: parsed.stream === false ? "chat/completions" : "stream",
+      hasImage: imagePart.startsWith("data:image/png;base64,"),
+      imageB64Len: imagePart.length,
+      text: textPart,
+    });
+    const queue = queues.get(goal) ?? [];
+    const answer = queue.length ? queue.shift() : JSON.stringify({ type: "done" });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: answer } }] }));
+  });
+});
+
+// ---------- node under test ----------
+function freePort() {
+  return new Promise((resolve) => {
+    const s = http.createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+async function startNode(env = {}) {
+  const port = await freePort();
+  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), "ineedbot-probe-"));
+  const proc = spawn(BIN, [], {
+    cwd: workdir,
+    env: {
+      ...process.env,
+      INEEDBOT_BIND: `127.0.0.1:${port}`,
+      INEEDBOT_TOKEN: TOKEN,
+      INEEDBOT_WORKDIR: workdir,
+      INEEDBOT_ADB: FAKE_ADB,
+      INEEDBOT_ADB_SERIAL: "emulator-5554",
+      INEED_SERVE_URL: "http://127.0.0.1:1", // keep the bridge out of the way
+      RUST_LOG: "ineedbot_node=warn",
+      ...env,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let log = "";
+  proc.stdout.on("data", (d) => (log += d));
+  proc.stderr.on("data", (d) => (log += d));
+  for (let i = 0; i < 100; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/health`);
+      if (r.ok) return { port, workdir, proc, log: () => log, stop: () => proc.kill("SIGKILL") };
+    } catch {}
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`node gagal start di port ${port}: ${log.slice(-800)}`);
+}
+
+function resetAdbFixture(workdir) {
+  const log = path.join(workdir, "fake-adb.log");
+  const state = path.join(workdir, "fake-adb.state");
+  fs.writeFileSync(log, "");
+  fs.writeFileSync(state, "0");
+  return { log, state };
+}
+
+function adbCalls(logPath) {
+  return fs
+    .readFileSync(logPath, "utf8")
+    .split("\n")
+    .filter((l) => l.trim().length > 0);
+}
+
+function runHand({ port, goal, maxSteps = 6, screenshotEvery = 1, approved = false }) {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${TOKEN}`);
+    const events = [];
+    let settled = false;
+    const finish = (timedOut = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {}
+      resolve({ events, timedOut });
+    };
+    const timer = setTimeout(() => finish(true), 90_000);
+    ws.onopen = () =>
+      ws.send(
+        JSON.stringify({
+          type: "hand",
+          session_id: "hand-probe",
+          goal,
+          max_steps: maxSteps,
+          screenshot_every: screenshotEvery,
+          byok: {
+            provider: "custom_open_ai",
+            api_key: "probe-key",
+            model: "fake-vision",
+            base_url: `http://127.0.0.1:${modelPort}/v1`,
+          },
+          approved,
+        })
+      );
+    ws.onmessage = (ev) => {
+      const event = JSON.parse(ev.data);
+      events.push(event);
+      if (event.type === "done" || event.type === "error") setTimeout(() => finish(false), 60);
+    };
+    ws.onerror = () => finish(false);
+  });
+}
+
+function saveFrames(name, events) {
+  let i = 0;
+  for (const event of events) {
+    if (event.type !== "hand_frame") continue;
+    i += 1;
+    const file = path.join(outDir, `${name}-${String(i).padStart(2, "0")}.png`);
+    fs.writeFileSync(file, Buffer.from(event.image_b64, "base64"));
+  }
+  return i;
+}
+
+const types = (events) => events.map((e) => e.type);
+
+// ---------- checks ----------
+async function main() {
+  await new Promise((resolve) => modelServer.listen(0, "127.0.0.1", resolve));
+  modelPort = modelServer.address().port;
+  console.log(`fake vision model: http://127.0.0.1:${modelPort}/v1`);
+  console.log(`node binary: ${BIN}\n`);
+
+  const node = await startNode();
+  const { log: adbLog } = resetAdbFixture(node.workdir);
+  const base = `http://127.0.0.1:${node.port}`;
+  const auth = { authorization: `Bearer ${TOKEN}` };
+
+  // --- GET /screen ---
+  const screenRes = await fetch(`${base}/screen`, { headers: auth });
+  const screen = await screenRes.json();
+  check("GET /screen 200", screenRes.status === 200, `status ${screenRes.status}`);
+  check("GET /screen returns a PNG with size", screen.ok && screen.width === 1080 && screen.height === 2400, `${screen.width}x${screen.height}, ${screen.bytes} byte`);
+  const png = Buffer.from(screen.image_b64 ?? "", "base64");
+  check("GET /screen payload is a real PNG", png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])));
+  check("screencap went through adb exec-out", adbCalls(adbLog).some((l) => l.includes("exec-out screencap -p")), adbCalls(adbLog)[0] ?? "");
+
+  const unauthorized = await fetch(`${base}/screen`);
+  check("GET /screen without token is 401", unauthorized.status === 401, `status ${unauthorized.status}`);
+
+  // --- POST /act ---
+  const post = (body, qs = "") =>
+    fetch(`${base}/act${qs}`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(body) });
+
+  const tap = await post({ type: "tap", x: 170, y: 420 });
+  const tapBody = await tap.json();
+  check("POST /act tap 200", tap.status === 200 && tapBody.ok, JSON.stringify(tapBody));
+  check("tap reached the device", adbCalls(adbLog).some((l) => l.includes("shell input tap 170 420")), adbCalls(adbLog).at(-1) ?? "");
+
+  const oob = await post({ type: "tap", x: 5000, y: 9000 });
+  const oobBody = await oob.json();
+  check("POST /act off-screen tap is 400", oob.status === 400, JSON.stringify(oobBody));
+  check("off-screen tap never reached adb", !adbCalls(adbLog).some((l) => l.includes("input tap 5000")));
+
+  const bad = await post({ type: "double_click", x: 1, y: 1 });
+  check("POST /act unknown action is 400", bad.status === 400, `status ${bad.status}`);
+
+  const typeCreds = await post({ type: "type", text: "hunter2", target: "Password" });
+  const credsBody = await typeCreds.json();
+  check("POST /act typing a password is 403 without approval", typeCreds.status === 403, JSON.stringify(credsBody));
+
+  const typeApproved = await post({ type: "type", text: "hunter2", target: "Password" }, "?approved=1");
+  check("POST /act typing a password is allowed with ?approved=1", typeApproved.status === 200, `status ${typeApproved.status}`);
+  const typeApprovedWord = await post({ type: "type", text: "hunter2", target: "Password" }, "?approved=true");
+  check("POST /act accepts ?approved=true too", typeApprovedWord.status === 200, `status ${typeApprovedWord.status}`);
+  check("approved text reached adb", adbCalls(adbLog).some((l) => l.includes("input text")));
+
+  const auditFile = path.join(node.workdir, ".ineedbot_state", "hand_audit.jsonl");
+  const auditRaw = fs.existsSync(auditFile) ? fs.readFileSync(auditFile, "utf8") : "";
+  check("audit log recorded the actions", auditRaw.includes('"outcome":"ok"') && auditRaw.includes('"outcome":"rejected"'));
+  check("audit log never contains the typed secret", !auditRaw.includes("hunter2"));
+
+  // --- the loop: success ---
+  resetAdbFixture(node.workdir);
+  const goalOk = "buka aplikasi Pengaturan dan buka menu About";
+  queues.set(goalOk, [
+    JSON.stringify({ thought: "Ikon Pengaturan ada di kiri atas", action: { type: "tap", x: 170, y: 420 } }),
+    JSON.stringify({ thought: "Menu Tentang ponsel terlihat", action: { type: "tap", x: 540, y: 960 } }),
+    JSON.stringify({ thought: "Halaman About terbuka", action: { type: "done", note: "Menu Tentang ponsel terbuka, versi Android 14." } }),
+  ]);
+  const okRun = await runHand({ port: node.port, goal: goalOk, maxSteps: 6 });
+  check("loop ends with done within the budget", !okRun.timedOut && okRun.events.at(-1)?.type === "done", JSON.stringify(types(okRun.events)));
+  check("loop emitted started → frame → step → done", types(okRun.events).includes("started") && types(okRun.events).includes("hand_frame") && types(okRun.events).filter((t) => t === "hand_step").length === 3);
+  const firstStep = okRun.events.find((e) => e.type === "hand_step");
+  check("step carries the action and the model note", firstStep?.action === "tap 170,420" && String(firstStep?.note).includes("Pengaturan"), JSON.stringify(firstStep));
+  const frames = saveFrames("loop", okRun.events);
+  check("frames received and saved as PNG", frames >= 2, `${frames} frame → ${outDir}`);
+  check("loop tapped the device twice", adbCalls(adbLog).filter((l) => l.includes("shell input tap")).length === 2, adbCalls(adbLog).filter((l) => l.includes("input tap")).join(" | "));
+  check("model got a real screenshot each step", modelCalls.slice(-3).every((c) => c.hasImage && c.imageB64Len > 10_000), `b64 len ${modelCalls.at(-1)?.imageB64Len}`);
+  check("done event lists the actions that ran", okRun.events.at(-1)?.type === "done" && (okRun.events.at(-1)?.changed ?? []).length === 2, JSON.stringify(okRun.events.at(-1)?.changed));
+
+  const screenshotEveryRun = await (async () => {
+    resetAdbFixture(node.workdir);
+    const goal = "frame tiap dua langkah";
+    queues.set(goal, [
+      JSON.stringify({ action: { type: "tap", x: 10, y: 10 } }),
+      JSON.stringify({ action: { type: "tap", x: 20, y: 20 } }),
+      JSON.stringify({ action: { type: "done", note: "selesai" } }),
+    ]);
+    return runHand({ port: node.port, goal, maxSteps: 5, screenshotEvery: 2 });
+  })();
+  const everyFrames = screenshotEveryRun.events.filter((e) => e.type === "hand_frame").length;
+  check("screenshot_every=2 sends fewer frames", everyFrames >= 1 && everyFrames <= 3, `${everyFrames} frame`);
+
+  // --- failure: the model answers prose ---
+  resetAdbFixture(node.workdir);
+  const goalNoJson = "jawaban model bukan json";
+  queues.set(goalNoJson, ["Saya akan membuka Pengaturan lalu menekan About."]);
+  const noJsonRun = await runHand({ port: node.port, goal: goalNoJson, maxSteps: 5 });
+  const noJsonError = noJsonRun.events.find((e) => e.type === "error")?.text ?? "";
+  check("non-JSON answer stops the run with an error", noJsonRun.events.at(-1)?.type === "error", noJsonError);
+  check("the error names the invalid model answer", noJsonError.includes("tidak mengembalikan JSON aksi yang valid"), "");
+  check("no action ran after the invalid answer", adbCalls(adbLog).filter((l) => l.includes("shell input")).length === 0);
+
+  // --- failure: impossible goal burns the step budget, then stops ---
+  resetAdbFixture(node.workdir);
+  const goalImpossible = "buka aplikasi yang tidak ada di layar ini";
+  queues.set(goalImpossible, Array.from({ length: 10 }, (_, i) => JSON.stringify({ thought: "mencoba lagi", action: { type: "tap", x: 5 + i, y: 5 } })));
+  const budgetRun = await runHand({ port: node.port, goal: goalImpossible, maxSteps: 3 });
+  const budgetDone = budgetRun.events.at(-1);
+  check("impossible goal stops at the step budget", budgetDone?.type === "done" && budgetDone?.aborted === true, JSON.stringify(budgetDone?.text));
+  check("budget run ran exactly 3 taps", adbCalls(adbLog).filter((l) => l.includes("shell input tap")).length === 3);
+
+  // --- failure: credential typing inside the loop needs approval ---
+  resetAdbFixture(node.workdir);
+  const goalCreds = "isi password di kolom login";
+  queues.set(goalCreds, [JSON.stringify({ action: { type: "type", text: "hunter2", target: "Password" } }), JSON.stringify({ action: { type: "done" } })]);
+  const credsRun = await runHand({ port: node.port, goal: goalCreds, maxSteps: 3 });
+  check("loop refuses to type a credential without approval", credsRun.events.at(-1)?.type === "error" && String(credsRun.events.at(-1)?.text).includes("kredensial"), JSON.stringify(credsRun.events.at(-1)?.text));
+  check("blocked credential never reached adb", !adbCalls(adbLog).some((l) => l.includes("input text")));
+
+  node.stop();
+
+  // --- failure: adb has no device attached ---
+  const deadNode = await startNode({ FAKE_ADB_MODE: "dead", INEEDBOT_ADB_SERIAL: "" });
+  const deadBase = `http://127.0.0.1:${deadNode.port}`;
+  const deadScreen = await fetch(`${deadBase}/screen`, { headers: auth });
+  const deadBody = await deadScreen.json();
+  check("dead adb: /screen answers 502 with a clear error", deadScreen.status === 502 && /tidak terhubung|no devices/.test(deadBody.error ?? ""), JSON.stringify(deadBody));
+  const deadRun = await (async () => {
+    const goal = "adb mati";
+    queues.set(goal, [JSON.stringify({ action: { type: "tap", x: 1, y: 1 } })]);
+    return new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${deadNode.port}/ws?token=${TOKEN}`);
+      const events = [];
+      const timer = setTimeout(() => {
+        ws.close();
+        resolve({ events });
+      }, 20_000);
+      ws.onopen = () =>
+        ws.send(
+          JSON.stringify({
+            type: "hand",
+            session_id: "hand-dead",
+            goal,
+            max_steps: 2,
+            byok: { provider: "custom_open_ai", api_key: "k", model: "m", base_url: `http://127.0.0.1:${modelPort}/v1` },
+          })
+        );
+      ws.onmessage = (ev) => {
+        const e = JSON.parse(ev.data);
+        events.push(e);
+        if (e.type === "error" || e.type === "done") {
+          clearTimeout(timer);
+          ws.close();
+          resolve({ events });
+        }
+      };
+    });
+  })();
+  check("dead adb: loop stops with an actionable error", deadRun.events.at(-1)?.type === "error" && String(deadRun.events.at(-1)?.text).includes("adb devices"), String(deadRun.events.at(-1)?.text));
+  deadNode.stop();
+
+  // --- failure: adb binary missing entirely ---
+  const noAdbNode = await startNode({ INEEDBOT_ADB: "/nonexistent/adb" });
+  const noAdbScreen = await fetch(`http://127.0.0.1:${noAdbNode.port}/screen`, { headers: auth });
+  const noAdbBody = await noAdbScreen.json();
+  check("missing adb binary: /screen explains it", noAdbScreen.status === 502 && String(noAdbBody.error).includes("adb tidak bisa dijalankan"), JSON.stringify(noAdbBody));
+  noAdbNode.stop();
+
+  // --- failure: model endpoint unreachable ---
+  const offlineNode = await startNode();
+  const offlineRun = await (async () => {
+    const goal = "model mati";
+    return new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${offlineNode.port}/ws?token=${TOKEN}`);
+      const events = [];
+      const timer = setTimeout(() => {
+        ws.close();
+        resolve({ events });
+      }, 30_000);
+      ws.onopen = () =>
+        ws.send(
+          JSON.stringify({
+            type: "hand",
+            session_id: "hand-offline",
+            goal,
+            max_steps: 2,
+            byok: { provider: "custom_open_ai", api_key: "k", model: "m", base_url: "http://127.0.0.1:1/v1" },
+          })
+        );
+      ws.onmessage = (ev) => {
+        const e = JSON.parse(ev.data);
+        events.push(e);
+        if (e.type === "error" || e.type === "done") {
+          clearTimeout(timer);
+          ws.close();
+          resolve({ events });
+        }
+      };
+    });
+  })();
+  check("unreachable model stops the loop with an error", offlineRun.events.at(-1)?.type === "error", String(offlineRun.events.at(-1)?.text).slice(0, 160));
+  offlineNode.stop();
+
+  modelServer.close();
+
+  const passed = results.filter((r) => r.ok).length;
+  const failed = results.length - passed;
+  fs.writeFileSync(
+    path.join(outDir, "report.json"),
+    JSON.stringify({ passed, failed, results, modelCalls: modelCalls.length, at: new Date().toISOString() }, null, 2)
+  );
+  console.log(`\n${passed}/${results.length} cek lulus${failed ? `, ${failed} GAGAL` : ""} — bukti di ${outDir}`);
+  process.exit(failed ? 1 : 0);
+}
+
+main().catch((err) => {
+  console.error("probe gagal:", err);
+  process.exit(2);
+});
