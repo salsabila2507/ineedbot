@@ -4,3 +4,5 @@ apps/ineedbot-app/src-tauri/gen/
 apk-output/
 .DS_Store
 *.log
+.ineedbot_state/
+hand-frames/

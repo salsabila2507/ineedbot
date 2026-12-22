@@ -1,0 +1,15 @@
+name: PR tests
+
+# build.yml only runs on pushes to main/master, so a pull request had no checks
+# at all. This runs the same Rust suite the release build gates on, for PRs.
+on:
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  cargo-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p ineedbot-core -p ineedbot-node

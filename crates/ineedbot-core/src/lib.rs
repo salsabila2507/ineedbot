@@ -263,7 +263,28 @@ pub enum ClientEnvelope {
         logs: String,
     },
     ReadLogs,
+    /// Screen-driven loop: look at the device, pick one action per step, repeat.
+    Hand {
+        session_id: String,
+        goal: String,
+        #[serde(default = "default_max_steps")]
+        max_steps: u32,
+        #[serde(default = "default_screenshot_every")]
+        screenshot_every: u32,
+        byok: ByokConfig,
+        /// Set once the person approved typing credentials on screen.
+        #[serde(default)]
+        approved: bool,
+    },
     Ping,
+}
+
+fn default_max_steps() -> u32 {
+    20
+}
+
+fn default_screenshot_every() -> u32 {
+    1
 }
 
 /// Cloud Gateway (`ineedbot-node`) / Lokal Agent -> Mobile UI streaming events.
@@ -348,6 +369,20 @@ pub enum AgentEvent {
         node_logs: String,
         client_logs: String,
     },
+    /// One executed (or attempted) step of a Hand run.
+    HandStep {
+        session_id: String,
+        step: u32,
+        action: String,
+        note: String,
+    },
+    /// A screenshot the loop looked at, so the app can show what the agent saw.
+    HandFrame {
+        session_id: String,
+        image_b64: String,
+        width: u32,
+        height: u32,
+    },
     Pong,
 }
 
@@ -369,6 +404,90 @@ mod tests {
                 assert_eq!(name, "read_file");
             }
             _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
+    fn roundtrip_hand() {
+        let env = ClientEnvelope::Hand {
+            session_id: "hand-1".into(),
+            goal: "buka Pengaturan".into(),
+            max_steps: 12,
+            screenshot_every: 2,
+            byok: ByokConfig {
+                provider: ProviderKind::CustomOpenAi,
+                api_key: "k".into(),
+                model: "vlm".into(),
+                base_url: Some("https://router.example/v1".into()),
+            },
+            approved: false,
+        };
+        let raw = serde_json::to_string(&env).unwrap();
+        assert!(raw.contains("\"type\":\"hand\""));
+        let dec: ClientEnvelope = serde_json::from_str(&raw).unwrap();
+        match dec {
+            ClientEnvelope::Hand {
+                session_id,
+                max_steps,
+                screenshot_every,
+                approved,
+                ..
+            } => {
+                assert_eq!(session_id, "hand-1");
+                assert_eq!(max_steps, 12);
+                assert_eq!(screenshot_every, 2);
+                assert!(!approved);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hand_defaults_are_bounded() {
+        let raw = r#"{"type":"hand","session_id":"s","goal":"g",
+            "byok":{"provider":"custom_open_ai","api_key":"k","model":"m","base_url":null}}"#;
+        let dec: ClientEnvelope = serde_json::from_str(raw).unwrap();
+        match dec {
+            ClientEnvelope::Hand {
+                max_steps,
+                screenshot_every,
+                approved,
+                ..
+            } => {
+                assert_eq!(max_steps, 20);
+                assert_eq!(screenshot_every, 1);
+                assert!(!approved);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roundtrip_step_and_frame() {
+        let step = AgentEvent::HandStep {
+            session_id: "s".into(),
+            step: 3,
+            action: "tap 10,20".into(),
+            note: "tekan ikon Pengaturan".into(),
+        };
+        let raw = serde_json::to_string(&step).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<AgentEvent>(&raw).unwrap(),
+            AgentEvent::HandStep { step: 3, .. }
+        ));
+
+        let frame = AgentEvent::HandFrame {
+            session_id: "s".into(),
+            image_b64: "iVBORw0KGgo=".into(),
+            width: 1080,
+            height: 2400,
+        };
+        let raw = serde_json::to_string(&frame).unwrap();
+        match serde_json::from_str::<AgentEvent>(&raw).unwrap() {
+            AgentEvent::HandFrame { width, height, .. } => {
+                assert_eq!((width, height), (1080, 2400));
+            }
+            other => panic!("unexpected variant: {other:?}"),
         }
     }
 
@@ -404,7 +523,10 @@ mod tests {
             },
             agent_md: "rules".into(),
             memory: "user prefers port 8090".into(),
-            history: vec![ChatMessage { role: "user".into(), content: "buat web".into() }],
+            history: vec![ChatMessage {
+                role: "user".into(),
+                content: "buat web".into(),
+            }],
             vault_hints: vec!["SMTP_PASS (shared)".into()],
             permission_mode: PermissionMode::Ask,
             approved: false,

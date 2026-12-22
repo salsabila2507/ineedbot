@@ -1,4 +1,6 @@
 mod bridge;
+mod device;
+mod hand;
 mod llm;
 mod protocol;
 mod store;
@@ -15,6 +17,7 @@ use axum::{
     routing::{any, get},
     Json, Router,
 };
+use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use ineedbot_core::{AgentEvent, ClientEnvelope};
 use reqwest::Client;
@@ -25,6 +28,111 @@ use tokio::sync::mpsc;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
+/// `ineedbot-node hand "<tujuan>"`: the same Hand loop as the app, printed to a
+/// terminal, with every frame saved so a person can see what the agent saw.
+async fn run_hand_cli(goal: String) -> i32 {
+    use ineedbot_core::{ByokConfig, ProviderKind};
+
+    let base_url = std::env::var("INEEDBOT_HAND_BASE_URL")
+        .ok()
+        .or_else(|| std::env::var("ROUTER_BASE_URL").ok())
+        .filter(|s| !s.trim().is_empty());
+    let api_key = std::env::var("INEEDBOT_HAND_API_KEY")
+        .ok()
+        .or_else(|| std::env::var("ROUTER_API_KEY").ok())
+        .unwrap_or_default();
+    let model = std::env::var("INEEDBOT_HAND_MODEL")
+        .ok()
+        .or_else(|| std::env::var("ROUTER_MODEL").ok())
+        .unwrap_or_default();
+    if api_key.trim().is_empty() {
+        eprintln!("API key model visual kosong: set INEEDBOT_HAND_API_KEY (atau ROUTER_API_KEY)");
+        return 2;
+    }
+    let max_steps = std::env::var("INEEDBOT_HAND_MAX_STEPS")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(20);
+    let frames_dir = std::env::var("INEEDBOT_HAND_FRAMES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("hand-frames"));
+    let _ = std::fs::create_dir_all(&frames_dir);
+
+    let workdir = workspace::workspace_dir();
+    let device = device::AdbDevice::from_env();
+    let model = hand::OpenAiVision::new(
+        Client::new(),
+        ByokConfig {
+            provider: ProviderKind::CustomOpenAi,
+            api_key,
+            model,
+            base_url,
+        },
+    );
+    let run = hand::HandRun {
+        session_id: format!("cli-{}", uuid::Uuid::new_v4()),
+        goal: goal.clone(),
+        max_steps,
+        screenshot_every: 1,
+        approved: std::env::var("INEEDBOT_HAND_APPROVED").is_ok(),
+        vault: store::load_vault(&workdir),
+    };
+
+    println!("hand: {goal}");
+    println!("perangkat: {}", device.label());
+    let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
+    // The terminal client stays attached for the whole run, so this sender is
+    // only dropped when the process ends.
+    let (_cancel_sender, cancel) = tokio::sync::watch::channel(false);
+    let loop_task = tokio::spawn(async move {
+        hand::run_hand(&device, &model, &workdir, &run, &tx, cancel).await;
+    });
+
+    let mut frames = 0usize;
+    let mut exit_code = 0;
+    while let Some(event) = rx.recv().await {
+        match event {
+            AgentEvent::HandFrame {
+                image_b64,
+                width,
+                height,
+                ..
+            } => {
+                frames += 1;
+                let file = frames_dir.join(format!("frame-{frames:02}.png"));
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image_b64) {
+                    let _ = std::fs::write(&file, bytes);
+                    println!("[frame {frames}] {width}x{height} -> {}", file.display());
+                }
+            }
+            AgentEvent::HandStep {
+                step, action, note, ..
+            } => {
+                println!("[langkah {step}] {action} — {note}");
+            }
+            AgentEvent::Note { text, .. } => println!("[catatan] {text}"),
+            AgentEvent::Done {
+                text,
+                changed,
+                aborted,
+                ..
+            } => {
+                println!("\nhasil: {text} (aborted={aborted})");
+                for line in changed {
+                    println!("  {line}");
+                }
+            }
+            AgentEvent::Error { text, .. } => {
+                eprintln!("\nGAGAL: {text}");
+                exit_code = 1;
+            }
+            _ => {}
+        }
+    }
+    let _ = loop_task.await;
+    exit_code
+}
+
 #[derive(Clone)]
 struct AppState {
     http: Client,
@@ -32,6 +140,7 @@ struct AppState {
     ineed_serve_url: String,
     ineed_serve_token: Option<String>,
     workdir: PathBuf,
+    device: Arc<device::AdbDevice>,
 }
 
 #[derive(Deserialize)]
@@ -39,8 +148,30 @@ struct AuthQuery {
     token: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ActQuery {
+    token: Option<String>,
+    /// Set once a person approved typing credentials on screen (`true`, `1` or `yes`).
+    #[serde(default)]
+    approved: Option<String>,
+}
+
 #[tokio::main]
 async fn main() {
+    let mut args = std::env::args().skip(1);
+    if let Some(sub) = args.next() {
+        if sub == "hand" {
+            let goal = args.collect::<Vec<_>>().join(" ");
+            if goal.trim().is_empty() {
+                eprintln!("pakai: ineedbot-node hand \"buka Pengaturan, masuk About\"");
+                std::process::exit(2);
+            }
+            std::process::exit(run_hand_cli(goal).await);
+        }
+        eprintln!("perintah tidak dikenal: {sub} (yang tersedia: hand)");
+        std::process::exit(2);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -62,8 +193,8 @@ async fn main() {
         generated
     });
 
-    let ineed_serve_url = std::env::var("INEED_SERVE_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:7777".to_string());
+    let ineed_serve_url =
+        std::env::var("INEED_SERVE_URL").unwrap_or_else(|_| "http://127.0.0.1:7777".to_string());
     let ineed_serve_token = std::env::var("INEED_SERVE_TOKEN").ok();
     let workdir = workspace::workspace_dir();
 
@@ -96,10 +227,13 @@ async fn main() {
         ineed_serve_url,
         ineed_serve_token,
         workdir: workdir.clone(),
+        device: Arc::new(device::AdbDevice::from_env()),
     });
 
     let app = Router::new()
         .route("/health", get(health_handler))
+        .route("/screen", get(screen_handler))
+        .route("/act", axum::routing::post(act_handler))
         .route("/ports", get(ports_handler))
         .route("/logs", get(logs_handler))
         .route("/proxy/:port", any(proxy_root_handler))
@@ -109,7 +243,10 @@ async fn main() {
         .layer(CorsLayer::permissive())
         .with_state(state);
 
-    store::append_node_log(&workdir, &format!("[startup] ineedbot-node listening on http://{bind_addr}"));
+    store::append_node_log(
+        &workdir,
+        &format!("[startup] ineedbot-node listening on http://{bind_addr}"),
+    );
 
     info!(
         "ineedbot-node listening on http://{bind_addr} (workdir: {})",
@@ -127,6 +264,13 @@ fn is_authorized(headers: &HeaderMap, query_token: Option<&str>, expected: &str)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
     bearer.or(query_token).unwrap_or("") == expected
+}
+
+fn query_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -170,6 +314,103 @@ async fn ports_handler(
     }
     let ports = workspace::list_listening_ports().await;
     Json(json!({ "ports": ports })).into_response()
+}
+
+/// `GET /screen`: one PNG of the device screen as base64, plus its size.
+async fn screen_handler(
+    headers: HeaderMap,
+    Query(query): Query<AuthQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if !is_authorized(&headers, query.token.as_deref(), &state.auth_token) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    match state.device.screenshot().await {
+        Ok(screen) => Json(json!({
+            "ok": true,
+            "format": "png",
+            "device": state.device.label(),
+            "width": screen.width,
+            "height": screen.height,
+            "bytes": screen.png.len(),
+            "image_b64": device::b64(&screen.png),
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": err.message() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /act`: one input action on the device. Coordinates outside the screen
+/// and credential typing without approval are refused before adb runs.
+async fn act_handler(
+    headers: HeaderMap,
+    Query(query): Query<ActQuery>,
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> Response {
+    if !is_authorized(&headers, query.token.as_deref(), &state.auth_token) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let action = match serde_json::from_str::<device::Action>(&body) {
+        Ok(action) => action,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("aksi tidak valid: {err}"),
+                    "allowed": ["tap", "swipe", "type", "key", "scroll", "wait", "done"],
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(reason) = device::credential_block(&action, &store::load_vault(&state.workdir)) {
+        if !query_flag(query.approved.as_deref()) {
+            let record =
+                device::audit_record("http", 0, &action, "blocked_credentials", reason.as_str());
+            device::append_audit(&state.workdir, &record);
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": reason })),
+            )
+                .into_response();
+        }
+        let record =
+            device::audit_record("http", 0, &action, "approved_credentials", reason.as_str());
+        device::append_audit(&state.workdir, &record);
+    }
+
+    match state.device.execute(&action).await {
+        Ok(detail) => {
+            let record = device::audit_record("http", 0, &action, "ok", detail.as_str());
+            device::append_audit(&state.workdir, &record);
+            Json(json!({ "ok": true, "action": action.summary(), "result": detail }))
+                .into_response()
+        }
+        Err(err) => {
+            let fatal = err.is_fatal();
+            let record = device::audit_record(
+                "http",
+                0,
+                &action,
+                if fatal { "error" } else { "rejected" },
+                err.message(),
+            );
+            device::append_audit(&state.workdir, &record);
+            let status = if fatal {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "error": err.message() }))).into_response()
+        }
+    }
 }
 
 async fn proxy_root_handler(
@@ -297,6 +538,9 @@ async fn run_prompt_pipeline(
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(128);
+    // Lives exactly as long as this socket: the Hand loop subscribes to it and
+    // stops before touching the device once the client is gone.
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
     let ineed_ok = bridge::check_ineed_health(
         &state.http,
@@ -360,9 +604,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             ClientEnvelope::ListFiles { subpath, agent_id } => {
                 let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
                 let entries = workspace::list_workspace_files(&workdir, &subpath);
-                let _ = ev_tx
-                    .send(AgentEvent::FilesList { subpath, entries })
-                    .await;
+                let _ = ev_tx.send(AgentEvent::FilesList { subpath, entries }).await;
             }
             ClientEnvelope::ReadFile { path, agent_id } => {
                 let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
@@ -391,7 +633,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 let _ = ev_tx.send(AgentEvent::AgentMdContent { content }).await;
             }
             ClientEnvelope::ReadMemory { agent_id } => {
-                let aid = agent_id.clone().unwrap_or_else(|| "agent-default".to_string());
+                let aid = agent_id
+                    .clone()
+                    .unwrap_or_else(|| "agent-default".to_string());
                 let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
                 let content = workspace::read_memory_md(&workdir);
                 let _ = ev_tx
@@ -402,7 +646,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     .await;
             }
             ClientEnvelope::WriteMemory { content, agent_id } => {
-                let aid = agent_id.clone().unwrap_or_else(|| "agent-default".to_string());
+                let aid = agent_id
+                    .clone()
+                    .unwrap_or_else(|| "agent-default".to_string());
                 let workdir = workspace::agent_workdir(&state.workdir, agent_id.as_deref());
                 let _ = workspace::write_memory_md(&workdir, &content);
                 let _ = ev_tx
@@ -513,9 +759,39 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     let _ = tx.send(ev).await;
                 });
             }
+            ClientEnvelope::Hand {
+                session_id,
+                goal,
+                max_steps,
+                screenshot_every,
+                byok,
+                approved,
+            } => {
+                let device = state.device.clone();
+                let http = state.http.clone();
+                let workdir = state.workdir.clone();
+                let vault = store::load_vault(&state.workdir);
+                let tx = ev_tx.clone();
+                let cancel = cancel_rx.clone();
+                tokio::spawn(async move {
+                    let model = hand::OpenAiVision::new(http, byok);
+                    let run = hand::HandRun {
+                        session_id,
+                        goal,
+                        max_steps,
+                        screenshot_every,
+                        approved,
+                        vault,
+                    };
+                    hand::run_hand(device.as_ref(), &model, &workdir, &run, &tx, cancel).await;
+                });
+            }
             ClientEnvelope::UploadClientLogs { logs } => {
                 store::save_client_logs(&state.workdir, &logs);
-                store::append_node_log(&state.workdir, &format!("[logs] client logs uploaded ({} bytes)", logs.len()));
+                store::append_node_log(
+                    &state.workdir,
+                    &format!("[logs] client logs uploaded ({} bytes)", logs.len()),
+                );
                 let _ = ev_tx
                     .send(AgentEvent::LogsContent {
                         node_logs: store::read_node_logs(&state.workdir),
@@ -558,7 +834,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
                     composed_prompt.push_str("[App & Environment Context]\n");
                     composed_prompt.push_str(&format!("- Agent ID: {aid}\n"));
-                    composed_prompt.push_str(&format!("- Workspace Agent Anda: {}\n", agent_dir.display()));
+                    composed_prompt.push_str(&format!(
+                        "- Workspace Agent Anda: {}\n",
+                        agent_dir.display()
+                    ));
                     composed_prompt.push_str("- Anda berjalan di aplikasi mobile ineedbot yang memiliki fitur: Browser in-app per agent, Control computer (Terminal, Files di workspace Anda, Ports & Preview via /proxy/:port/), Memory per agent, dan Vault credential.\n");
                     composed_prompt.push_str("- Pahami bahasa Indonesia santai/singkat (misal 'grop/taruh ke port', 'landing page tadi', 'buka google'). Selalu cek isi workspace atau port aktif secara proaktif sebelum bertanya balik.\n");
                     composed_prompt.push_str("- Jika user meminta membuka situs/URL di browser, sertakan tag `[OPEN_BROWSER:https://...]` di jawaban Anda agar tab Browser APK langsung membukanya.\n");
@@ -570,19 +849,30 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     if !ports.is_empty() {
                         composed_prompt.push_str("[Listening Ports Currently Active]\n");
                         for p in &ports {
-                            composed_prompt.push_str(&format!("- Port {} ({}) -> preview {}\n", p.port, p.process, p.preview_path));
+                            composed_prompt.push_str(&format!(
+                                "- Port {} ({}) -> preview {}\n",
+                                p.port, p.process, p.preview_path
+                            ));
                         }
                         composed_prompt.push('\n');
                     }
 
-                    let eff_md = if !agent_md.trim().is_empty() { agent_md.trim() } else { disk_agent_md.trim() };
+                    let eff_md = if !agent_md.trim().is_empty() {
+                        agent_md.trim()
+                    } else {
+                        disk_agent_md.trim()
+                    };
                     if !eff_md.is_empty() {
                         composed_prompt.push_str("[AGENT.md Instructions]\n");
                         composed_prompt.push_str(eff_md);
                         composed_prompt.push_str("\n\n");
                     }
 
-                    let eff_mem = if !memory.trim().is_empty() { memory.trim() } else { disk_memory.trim() };
+                    let eff_mem = if !memory.trim().is_empty() {
+                        memory.trim()
+                    } else {
+                        disk_memory.trim()
+                    };
                     if !eff_mem.is_empty() {
                         composed_prompt.push_str("[Agent Memory]\n");
                         composed_prompt.push_str(eff_mem);
@@ -600,7 +890,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         }
                     }
                     if !v_lines.is_empty() {
-                        composed_prompt.push_str("[Vault Credentials Available (jangan tampilkan secret ke chat)]\n");
+                        composed_prompt.push_str(
+                            "[Vault Credentials Available (jangan tampilkan secret ke chat)]\n",
+                        );
                         for line in v_lines {
                             composed_prompt.push_str(&line);
                             composed_prompt.push('\n');
@@ -635,13 +927,24 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
+    let _ = cancel_tx.send(true);
     writer.abort();
 }
 
 async fn capture_chromium_screenshot(url: &str, agent_dir: &std::path::Path) -> Option<String> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
-    let bins = ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "chromium", "chromium-browser", "google-chrome"];
-    let bin = bins.iter().find(|b| std::path::Path::new(b).exists() || !b.starts_with('/')).copied()?;
+    let bins = [
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+    ];
+    let bin = bins
+        .iter()
+        .find(|b| std::path::Path::new(b).exists() || !b.starts_with('/'))
+        .copied()?;
     let profile_dir = agent_dir.join("browser_profile");
     let _ = std::fs::create_dir_all(&profile_dir);
     let ts = std::time::SystemTime::now()
@@ -692,7 +995,10 @@ async fn fetch_browser_page(
     let shot_fut = capture_chromium_screenshot(&url, agent_dir);
     let http_fut = client
         .get(&url)
-        .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36")
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
+        )
         .timeout(std::time::Duration::from_secs(15))
         .send();
 
@@ -740,7 +1046,11 @@ fn extract_html_title(html: &str) -> Option<String> {
     let gt = lower[start..].find('>')? + start + 1;
     let end = lower[gt..].find("</title>")? + gt;
     let title = html[gt..end].trim();
-    if title.is_empty() { None } else { Some(title.to_string()) }
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_string())
+    }
 }
 
 fn strip_html_tags(html: &str) -> String {
